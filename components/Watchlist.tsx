@@ -419,7 +419,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         <div>
           Created by{" "}
           <a 
-            href="https://github.com/Mamoon5G" 
+            href="https://github.com/Mamoon-5G" 
             target="_blank" 
             rel="noopener noreferrer"
             className="hover:text-indigo-500 transition-colors"

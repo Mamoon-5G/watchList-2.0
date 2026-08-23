@@ -43,7 +43,7 @@ Built with Next.js, Firebase, and Tailwind CSS.
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/Mamoon5G/watchly.git
+git clone https://github.com/Mamoon-5G/watchly.git
 cd watchly
 npm install
 ```
@@ -109,4 +109,4 @@ npm run lint     # Run ESLint
 ## License
 ---
 
-*Created by [Mamoon Siddiqui](https://github.com/Mamoon5G)*
+*Created by [Mamoon Siddiqui](https://github.com/Mamoon-5G)*
