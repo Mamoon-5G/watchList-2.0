@@ -36,17 +36,29 @@ Each user gets a **unique shareable profile** (`/username`) where visitors can s
 
 ## 📸 Screenshots
 
-### Landing & Authentication
-![Watchly Login](image3)  
-*Welcome screen with email/password authentication*
+### 🔐 Landing & Authentication Page
+The welcoming sign-in interface with email and password fields:
+- Clean, dark-themed login form
+- Easy navigation between Sign In and Sign Up
+- Professional branding with the Watchly logo
+- Responsive design for all devices
 
-### Watchlist Dashboard
-![Anime Watchlist - Pending](image1)  
-*Pending anime watchlist with status indicators and poster art*
+### 📺 Anime Watchlist - Pending Items
+Browse anime titles you're currently watching:
+- Colorful anime poster cards with release dates
+- Titles include: "Lord of Mysteries", "Haikyu!!", "Frieren: Beyond Journey's End", "Cowboy Bebop"
+- Each card displays rating (★ 8.5, 8.4, 9.1, 8.6)
+- Quick delete button for easy management
+- Organized grid layout with beautiful imagery
 
-### Completed Items
-![Finished Watchlist - Movies & Shows](image2)  
-*Finished items across multiple categories with ratings and metadata*
+### ✅ Finished Watchlist - Movies & Shows
+Your completed entertainment catalog across multiple categories:
+- Movies: "Vertigo" (1958, 8.1★), "The Curious Case of Benjamin Button" (2008, 7.6★)
+- Shows: "The Truman Show" (1998, 8.2★), "No Country for Old Men" (2007, 7.9★)
+- Additional classics: "12 Angry Men", "Homebound", and more
+- Status indicators (checkmarks) for completed items
+- Director and cast information displayed
+- Rich metadata and poster art
 
 ---
 
