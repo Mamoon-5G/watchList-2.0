@@ -36,18 +36,16 @@ Each user gets a **unique shareable profile** (`/username`) where visitors can s
 
 ## 📸 Screenshots
 
-### 🔐 Landing & Authentication Page
-The welcoming sign-in interface with email and password fields:
-- Clean, dark-themed login form
-- Easy navigation between Sign In and Sign Up
-- Professional branding with the Watchly logo
-- Responsive design for all devices
+### 📊 Dashboard & Overview
+![Dashboard](./public/screenshots/dashboard.png)
 
-### 📺 Anime Watchlist - Pending Items
+### 📺 Series Watchlist
+![Series Watchlist](./public/screenshots/series.png)
+
+### 🎌 Anime Watchlist
+![Anime Watchlist](./public/screenshots/anime.png)
 Browse anime titles you're currently watching:
 - Colorful anime poster cards with release dates
-- Titles include: "Lord of Mysteries", "Haikyu!!", "Frieren: Beyond Journey's End", "Cowboy Bebop"
-- Each card displays rating (★ 8.5, 8.4, 9.1, 8.6)
 - Quick delete button for easy management
 - Organized grid layout with beautiful imagery
 
