@@ -11,6 +11,17 @@ export function cleanQuery(query: string) {
     .trim() || query; // fallback to original if completely empty after replace
 }
 
+function extractOriginCountries(data: any): string[] {
+  const raw: string[] =
+    Array.isArray(data?.origin_country) && data.origin_country.length > 0
+      ? data.origin_country
+      : Array.isArray(data?.production_countries)
+        ? data.production_countries.map((c: any) => c?.iso_3166_1).filter(Boolean)
+        : [];
+
+  return Array.from(new Set(raw.map((code) => String(code).trim().toUpperCase()).filter(Boolean)));
+}
+
 export async function searchTMDBOptions(query: string, type: Category): Promise<SearchResult[]> {
   if (!TMDB_API_KEY || !query) return [];
 
@@ -90,6 +101,77 @@ export async function getTMDBDetails(id: string, type: Category): Promise<{ imag
   } catch (error) {
     console.error('TMDB details error:', error);
     return { imageUrl: null };
+  }
+}
+
+/**
+ * Resolves origin country ISO codes for a movie or series using TMDB,
+ * matching by poster path, release year, and title.
+ */
+export async function resolveTMDBOriginCountries(item: {
+  name: string;
+  type: Category;
+  releaseYear?: string | null;
+  imageUrl?: string | null;
+}): Promise<string[] | null> {
+  if (!TMDB_API_KEY || (item.type !== 'movie' && item.type !== 'series') || !item.name.trim()) {
+    return null;
+  }
+
+  const searchType = item.type === 'movie' ? 'movie' : 'tv';
+  const primaryQuery = cleanQuery(item.name);
+  const fallbackQuery = primaryQuery.replace(/\b(?:rest|all|remaining|full)\s+seasons?\b/gi, '').replace(/\s{2,}/g, ' ').trim();
+  const queries = fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
+  const headers = { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` };
+
+  try {
+    let results: any[] = [];
+    let activeQuery = primaryQuery;
+
+    for (const q of queries) {
+      const response = await axios.get(
+        `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
+        { headers, timeout: 5000 }
+      );
+      if (Array.isArray(response.data?.results) && response.data.results.length > 0) {
+        results = response.data.results;
+        activeQuery = q;
+        break;
+      }
+    }
+
+    if (results.length === 0) return [];
+
+    const posterPath = item.imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
+    const targetYear = item.releaseYear?.trim();
+    const normalizedQuery = activeQuery.toLowerCase();
+
+    const getYear = (entry: any) => String(entry?.release_date || entry?.first_air_date || '').split('-')[0];
+    const getTitle = (entry: any) => String(entry?.title || entry?.name || '').trim().toLowerCase();
+
+    const bestMatch =
+      (posterPath ? results.find((r) => r.poster_path === posterPath) : undefined) ||
+      (targetYear
+        ? results.find((r) => getYear(r) === targetYear && getTitle(r) === normalizedQuery) ||
+          results.find((r) => getYear(r) === targetYear)
+        : undefined) ||
+      results.find((r) => getTitle(r) === normalizedQuery) ||
+      results[0];
+
+    if (!bestMatch) return [];
+
+    if (searchType === 'tv' && Array.isArray(bestMatch.origin_country) && bestMatch.origin_country.length > 0) {
+      return extractOriginCountries(bestMatch);
+    }
+
+    const detailsRes = await axios.get(
+      `${BASE_URL}/${searchType}/${bestMatch.id}?api_key=${TMDB_API_KEY}`,
+      { headers, timeout: 5000 }
+    );
+    return extractOriginCountries(detailsRes.data);
+  } catch (error) {
+    console.error('TMDB origin country resolution error:', error);
+    return null;
   }
 }
 

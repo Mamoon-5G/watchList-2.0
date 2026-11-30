@@ -6,16 +6,47 @@ import { db, auth } from '@/lib/firebase';
 import { collection, query, orderBy, onSnapshot, addDoc, updateDoc, doc, deleteDoc } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { Category, WatchlistItem as WatchlistItemType } from '@/lib/types';
+import {
+  SecondaryFilter,
+  SECONDARY_FILTER_OPTIONS,
+  hasSecondaryFilters,
+  matchesSecondaryFilter,
+  getSecondaryFilterLabel,
+} from '@/lib/filters';
 import { WatchlistItem } from './WatchlistItem';
 import { AddItemComposer } from './AddItemComposer';
 import { ThemeToggle } from './ThemeToggle';
-import { searchTMDBOptions, getTMDBDetails } from '@/lib/tmdb';
-import { searchBookOptions } from '@/lib/books';
-import { searchAniListOptions } from '@/lib/anilist';
+import { resolveTMDBOriginCountries } from '@/lib/tmdb';
+import { resolveBookFormatTags } from '@/lib/books';
 import { toast } from 'sonner';
 import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useRouter } from 'next/navigation';
+
+const ORIGIN_COUNTRY_CACHE_KEY = 'watchly_origin_countries_v1';
+
+function getOriginCacheKey(item: Pick<WatchlistItemType, 'type' | 'name' | 'releaseYear'>): string {
+  return `${item.type}:${item.name.trim().toLowerCase()}:${item.releaseYear ?? ''}`;
+}
+
+function readOriginCache(): Record<string, string[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ORIGIN_COUNTRY_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeOriginCache(cache: Record<string, string[]>) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ORIGIN_COUNTRY_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 export function Watchlist({ profileUid, profileUsername }: { profileUid: string, profileUsername: string }) {
   const [items, setItems] = useState<WatchlistItemType[]>([]);
@@ -25,10 +56,20 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   const [firebaseError, setFirebaseError] = useState(false);
   
   const [activeTab, setActiveTab] = useState<Category | 'all'>('all');
+  const [secondaryFilter, setSecondaryFilter] = useState<SecondaryFilter>('all');
+  const [resolvedCountries, setResolvedCountries] = useState<Record<string, string[]>>({});
+  const [isResolvingCountries, setIsResolvingCountries] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(new Set());
   const deleteTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const resolvedCountriesRef = useRef<Record<string, string[]>>({});
+  const resolveRunIdRef = useRef(0);
 
   const router = useRouter();
+
+  const mergeResolvedCountries = useCallback((patch: Record<string, string[]>) => {
+    resolvedCountriesRef.current = { ...resolvedCountriesRef.current, ...patch };
+    setResolvedCountries(resolvedCountriesRef.current);
+  }, []);
 
   // Cleanup timeouts on unmount
   useEffect(() => {
@@ -187,9 +228,105 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     });
   }, [items, pendingDeleteIds]);
 
-  const filteredItems = useMemo(() => {
+  const handleTabChange = useCallback((tab: Category | 'all') => {
+    if (tab !== activeTab) {
+      setActiveTab(tab);
+      setSecondaryFilter('all');
+    }
+  }, [activeTab]);
+
+  const tabItems = useMemo(() => {
     return uniqueItems.filter(item => activeTab === 'all' || item.type === activeTab || (activeTab === 'books' && (item.type as string) === 'comics'));
   }, [uniqueItems, activeTab]);
+
+  // Resolve origin countries client-side (with localStorage cache) only when viewing Movies or Series
+  useEffect(() => {
+    if (firebaseError || loading || !hasSecondaryFilters(activeTab) || tabItems.length === 0) {
+      resolveRunIdRef.current++;
+      setIsResolvingCountries(false);
+      return;
+    }
+
+    const cache = readOriginCache();
+    const cachedPatch: Record<string, string[]> = {};
+    const toFetch: WatchlistItemType[] = [];
+
+    for (const item of tabItems) {
+      if (resolvedCountriesRef.current[item.id] !== undefined) continue;
+      const cached = cache[getOriginCacheKey(item)];
+      if (Array.isArray(cached) && cached.length > 0) {
+        cachedPatch[item.id] = cached;
+      } else {
+        toFetch.push(item);
+      }
+    }
+
+    if (Object.keys(cachedPatch).length > 0) {
+      mergeResolvedCountries(cachedPatch);
+    }
+
+    if (toFetch.length === 0) {
+      setIsResolvingCountries(false);
+      return;
+    }
+
+    const runId = ++resolveRunIdRef.current;
+    setIsResolvingCountries(true);
+
+    (async () => {
+      try {
+        const BATCH_SIZE = 8;
+        const updatedCache = { ...cache };
+
+        for (let i = 0; i < toFetch.length; i += BATCH_SIZE) {
+          if (resolveRunIdRef.current !== runId) break;
+          const batch = toFetch.slice(i, i + BATCH_SIZE);
+          const results = await Promise.all(
+            batch.map(async (item) => ({
+              item,
+              countries:
+                item.type === 'movie' || item.type === 'series'
+                  ? await resolveTMDBOriginCountries(item)
+                  : await resolveBookFormatTags(item),
+            }))
+          );
+
+          if (resolveRunIdRef.current !== runId) break;
+
+          const statePatch: Record<string, string[]> = {};
+          for (const { item, countries } of results) {
+            if (countries === null) continue;
+            statePatch[item.id] = countries;
+            if (countries.length > 0) {
+              updatedCache[getOriginCacheKey(item)] = countries;
+            }
+          }
+
+          if (Object.keys(statePatch).length > 0) {
+            mergeResolvedCountries(statePatch);
+            writeOriginCache(updatedCache);
+          }
+        }
+      } finally {
+        if (resolveRunIdRef.current === runId) {
+          setIsResolvingCountries(false);
+        }
+      }
+    })();
+
+    return () => {
+      resolveRunIdRef.current++;
+    };
+  }, [tabItems, activeTab, firebaseError, loading]);
+
+  const filteredItems = useMemo(() => {
+    if (!hasSecondaryFilters(activeTab) || secondaryFilter === 'all') {
+      return tabItems;
+    }
+    return tabItems.filter((item) =>
+      matchesSecondaryFilter(item.type, resolvedCountries[item.id], secondaryFilter)
+    );
+  }, [tabItems, activeTab, secondaryFilter, resolvedCountries]);
 
   const pendingItems = filteredItems.filter(item => !item.watched);
   const finishedItems = filteredItems.filter(item => item.watched);
@@ -270,21 +407,18 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
       )}
 
       {/* Tabs */}
-      <div className="grid grid-cols-5 sm:flex sm:justify-center gap-1 sm:gap-2 pb-2 border-b border-neutral-200/40 dark:border-neutral-800/40 mb-6 sm:mb-8 px-1 sm:px-0">
+      <div className={`grid grid-cols-5 sm:flex sm:justify-center gap-1 sm:gap-2 pb-2 border-b border-neutral-200/40 dark:border-neutral-800/40 px-1 sm:px-0 ${
+        hasSecondaryFilters(activeTab) ? 'mb-3 sm:mb-4' : 'mb-6 sm:mb-8'
+      }`}>
         {(['all', 'movie', 'series', 'anime', 'books'] as const).map((tab) => {
-          const count = tab === 'all' 
-            ? uniqueItems.length 
-            : tab === 'books' 
-              ? uniqueItems.filter(i => i.type === 'books' || (i.type as string) === 'comics').length 
-              : uniqueItems.filter(i => i.type === tab).length;
           return (
             <button
               key={tab}
               onMouseDown={(e) => {
                 e.preventDefault();
-                setActiveTab(tab as Category | 'all');
+                handleTabChange(tab as Category | 'all');
               }}
-              onClick={() => setActiveTab(tab as Category | 'all')}
+              onClick={() => handleTabChange(tab as Category | 'all')}
               className={`flex items-center justify-center sm:flex-none text-center px-1 sm:px-4 py-1.5 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap capitalize ${
                 activeTab === tab 
                   ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 shadow-sm' 
@@ -296,6 +430,48 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
           );
         })}
       </div>
+
+      {/* Secondary Regional Filters */}
+      <AnimatePresence initial={false}>
+        {hasSecondaryFilters(activeTab) && (
+          <motion.div
+            key={`secondary-filters-${activeTab}`}
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="flex items-center sm:justify-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-1 mb-5 sm:mb-6 px-1 sm:px-0"
+            role="tablist"
+            aria-label={
+              activeTab === 'movie'
+                ? 'Movie regional filters'
+                : activeTab === 'series'
+                  ? 'Series regional filters'
+                  : 'Book format filters'
+            }
+          >
+            {SECONDARY_FILTER_OPTIONS[activeTab]?.map((option) => {
+              const isSelected = secondaryFilter === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSecondaryFilter(option.id)}
+                  className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
+                    isSelected
+                      ? 'bg-indigo-500 text-white'
+                      : 'bg-neutral-200/60 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Lists */}
       <main className="space-y-6 flex-1">
@@ -409,7 +585,22 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
 
       {filteredItems.length === 0 && (
         <div className="py-12 border border-dashed border-neutral-200/40 dark:border-neutral-800/40 rounded-2xl text-center mt-4">
-          <p className="text-[10px] font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-widest opacity-50 italic">No entries yet</p>
+          {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all' && isResolvingCountries ? (
+            <div className="flex items-center justify-center gap-2 text-neutral-400 dark:text-neutral-500">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <p className="text-[10px] font-bold uppercase tracking-widest opacity-70">
+                Filtering {activeTab === 'movie' ? 'movies' : activeTab === 'series' ? 'series' : 'books'}...
+              </p>
+            </div>
+          ) : (
+            <p className="text-[10px] font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-widest opacity-50 italic">
+              {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all'
+                ? activeTab === 'books'
+                  ? `No ${getSecondaryFilterLabel(activeTab, secondaryFilter).toLowerCase()} yet`
+                  : `No ${getSecondaryFilterLabel(activeTab, secondaryFilter)} ${activeTab === 'movie' ? 'movies' : 'series'} yet`
+                : 'No entries yet'}
+            </p>
+          )}
         </div>
       )}
       </main>
