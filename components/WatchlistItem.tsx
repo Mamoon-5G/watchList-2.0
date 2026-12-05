@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import { WatchlistItem as WatchlistItemType } from '@/lib/types';
-import { Check, Trash2, Film, Tv, Book, Popcorn, Clock, BookOpen, Calendar } from 'lucide-react';
+import { getSeasonProgress, supportsSeasonTracking } from '@/lib/seasonUtils';
+import { Check, Trash2, Film, Tv, Book, Popcorn, BookOpen, Calendar, Layers } from 'lucide-react';
 import { motion } from 'motion/react';
 
 interface WatchlistItemProps {
@@ -10,10 +11,13 @@ interface WatchlistItemProps {
   isOwner: boolean;
   onToggle: (id: string, current: boolean) => void;
   onDelete: (id: string, name?: string) => void;
+  onOpenSeasons?: (item: WatchlistItemType) => void;
 }
 
-export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, onToggle, onDelete }: WatchlistItemProps) {
+export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, onToggle, onDelete, onOpenSeasons }: WatchlistItemProps) {
   const [imgError, setImgError] = useState(false);
+  const canTrackSeasons = supportsSeasonTracking(item.type);
+  const seasonProgress = getSeasonProgress(item);
 
   const getIcon = () => {
     switch (item.type as string) {
@@ -112,18 +116,34 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
                   ].filter(Boolean).join('   ·  ')}
                 </span>
                 {isOwner && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDelete(item.id, item.name);
-                    }}
-                    className="p-1 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer shrink-0 z-20 md:hidden"
-                    title="Delete item"
-                    aria-label="Delete item"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0 z-20 md:hidden">
+                    {canTrackSeasons && !seasonProgress && onOpenSeasons && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSeasons(item);
+                        }}
+                        className="p-1 rounded-lg text-neutral-400 hover:text-indigo-500 hover:bg-indigo-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
+                        title="Track seasons"
+                        aria-label="Track seasons"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDelete(item.id, item.name);
+                      }}
+                      className="p-1 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
+                      title="Delete item"
+                      aria-label="Delete item"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
               {item.type !== 'anime' && item.author && (
@@ -148,20 +168,75 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
           )}
         </div>
 
-        {/* Absolute Delete Button for PC screen */}
-        {isOwner && (
+        {/* Compact Season Progress Indicator */}
+        {seasonProgress && onOpenSeasons && (
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onDelete(item.id, item.name);
+              onOpenSeasons(item);
             }}
-            className="absolute bottom-3 right-3 p-1.5 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer z-20 hidden md:block"
-            title="Delete item"
-            aria-label="Delete item"
+            className={`mt-auto w-full text-left pt-1 group/seasons cursor-pointer ${isOwner ? 'md:pr-7' : ''}`}
+            title={isOwner ? 'Manage seasons' : 'View seasons'}
           >
-            <Trash2 className="w-4 h-4" />
+            <div className="flex items-center gap-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 group-hover/seasons:text-indigo-500 dark:group-hover/seasons:text-indigo-400 transition-colors">
+              <span className="truncate">
+                {[
+                  `${seasonProgress.watchedCount}/${seasonProgress.totalCount} watched`,
+                  seasonProgress.watchingCount > 0 ? `${seasonProgress.watchingCount} watching` : null,
+                  seasonProgress.skippedCount > 0 ? `${seasonProgress.skippedCount} skipped` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </div>
+            <div className="mt-1 h-1 w-full rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden flex">
+              {seasonProgress.watchedPercentage > 0 && (
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${seasonProgress.watchedPercentage}%` }}
+                />
+              )}
+              {seasonProgress.watchingPercentage > 0 && (
+                <div
+                  className="h-full bg-indigo-500 transition-all duration-300"
+                  style={{ width: `${seasonProgress.watchingPercentage}%` }}
+                />
+              )}
+            </div>
           </button>
+        )}
+
+        {/* Absolute Action Buttons for PC screen */}
+        {isOwner && (
+          <div className="absolute bottom-3 right-3 z-20 hidden md:flex items-center gap-0.5">
+            {canTrackSeasons && !seasonProgress && onOpenSeasons && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSeasons(item);
+                }}
+                className="p-1.5 rounded-lg text-neutral-400 hover:text-indigo-500 hover:bg-indigo-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
+                title="Track seasons"
+                aria-label="Track seasons"
+              >
+                <Layers className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(item.id, item.name);
+              }}
+              className="p-1.5 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
+              title="Delete item"
+              aria-label="Delete item"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
         )}
       </div>
     </motion.div>

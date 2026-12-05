@@ -10,7 +10,7 @@ import { searchBookOptions, getBookDetails } from '@/lib/books';
 import { searchAniListOptions } from '@/lib/anilist';
 
 interface AddItemComposerProps {
-  onAdd: (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null }) => void;
+  onAdd: (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null, tmdbId?: number | null, anilistId?: string | null }) => void;
   activeTab: Category | 'all';
 }
 
@@ -130,6 +130,15 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
       }
     }
 
+    const tmdbId =
+      targetOption && targetOption.source === 'TMDB' && (type === 'series' || type === 'anime')
+        ? (Number(targetOption.id) || null)
+        : null;
+    const anilistId =
+      targetOption && targetOption.source === 'AniList' && type === 'anime'
+        ? targetOption.id
+        : null;
+
     onAdd({
       name: name.trim(),
       type: type,
@@ -140,6 +149,8 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
       releaseYear: metadata.releaseYear || null,
       author: metadata.author || null,
       rating: metadata.rating || null,
+      tmdbId,
+      anilistId,
     });
     
     setName('');

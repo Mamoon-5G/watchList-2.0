@@ -13,7 +13,9 @@ import {
   matchesSecondaryFilter,
   getSecondaryFilterLabel,
 } from '@/lib/filters';
+import { serializeSeasonsForFirestore } from '@/lib/seasonUtils';
 import { WatchlistItem } from './WatchlistItem';
+import { SeasonTracker, SaveSeasonsPayload } from './SeasonTracker';
 import { AddItemComposer } from './AddItemComposer';
 import { ThemeToggle } from './ThemeToggle';
 import { resolveTMDBOriginCountries } from '@/lib/tmdb';
@@ -59,6 +61,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   const [secondaryFilter, setSecondaryFilter] = useState<SecondaryFilter>('all');
   const [resolvedCountries, setResolvedCountries] = useState<Record<string, string[]>>({});
   const [isResolvingCountries, setIsResolvingCountries] = useState(false);
+  const [seasonTrackerItemId, setSeasonTrackerItemId] = useState<string | null>(null);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(new Set());
   const deleteTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const resolvedCountriesRef = useRef<Record<string, string[]>>({});
@@ -116,7 +119,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     return () => unsubscribe();
   }, [profileUid, firebaseError]);
 
-  const handleAdd = async (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null }) => {
+  const handleAdd = async (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null, tmdbId?: number | null, anilistId?: string | null }) => {
     if (!isOwner) return;
     try {
       const itemsRef = collection(db, 'users', profileUid, 'watchlist');
@@ -130,7 +133,9 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         leadActor: data.leadActor || null,
         releaseYear: data.releaseYear || null,
         author: data.author || null,
-        rating: data.rating || null
+        rating: data.rating || null,
+        ...(data.tmdbId ? { tmdbId: data.tmdbId } : {}),
+        ...(data.anilistId ? { anilistId: data.anilistId } : {}),
       });
       toast.success('Added to watchlist');
     } catch (err) {
@@ -143,12 +148,42 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     if (!isOwner) return;
     try {
       const itemRef = doc(db, 'users', profileUid, 'watchlist', id);
-      await updateDoc(itemRef, { watched: !current, createdAt: Date.now() });
+      await updateDoc(itemRef, { watched: !current });
     } catch (err) {
       console.error(err);
       toast.error('Failed to update status');
     }
   }, [isOwner, profileUid]);
+
+  const handleSaveSeasons = useCallback(
+    async (itemId: string, payload: SaveSeasonsPayload) => {
+      if (!isOwner) return;
+      try {
+        const itemRef = doc(db, 'users', profileUid, 'watchlist', itemId);
+        const updatePayload: Record<string, any> = {
+          seasonTrackingEnabled: payload.seasonTrackingEnabled,
+          seasons: serializeSeasonsForFirestore(payload.seasons),
+        };
+        if (payload.tmdbId !== undefined) updatePayload.tmdbId = payload.tmdbId;
+        if (payload.anilistId !== undefined) updatePayload.anilistId = payload.anilistId;
+
+        await updateDoc(itemRef, updatePayload);
+      } catch (err) {
+        console.error(err);
+        toast.error('Failed to update seasons');
+        throw err;
+      }
+    },
+    [isOwner, profileUid]
+  );
+
+  const handleOpenSeasons = useCallback((item: WatchlistItemType) => {
+    setSeasonTrackerItemId(item.id);
+  }, []);
+
+  const handleCloseSeasons = useCallback(() => {
+    setSeasonTrackerItemId(null);
+  }, []);
 
   const handleDelete = useCallback((id: string, name?: string) => {
     if (!isOwner) return;
@@ -331,6 +366,14 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   const pendingItems = filteredItems.filter(item => !item.watched);
   const finishedItems = filteredItems.filter(item => item.watched);
 
+  const seasonTrackerItem = useMemo(
+    () =>
+      seasonTrackerItemId && !pendingDeleteIds.has(seasonTrackerItemId)
+        ? items.find((i) => i.id === seasonTrackerItemId) ?? null
+        : null,
+    [items, pendingDeleteIds, seasonTrackerItemId]
+  );
+
   if (loading || authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
@@ -505,7 +548,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
                     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                       <AnimatePresence mode="popLayout">
                         {catPending.map(item => (
-                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} />
+                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
                         ))}
                       </AnimatePresence>
                     </div>
@@ -524,7 +567,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
                     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                       <AnimatePresence mode="popLayout">
                         {catFinished.map(item => (
-                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} />
+                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
                         ))}
                       </AnimatePresence>
                     </div>
@@ -555,7 +598,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                 <AnimatePresence mode="popLayout">
                   {pendingItems.map(item => (
-                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} />
+                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
                   ))}
                 </AnimatePresence>
               </div>
@@ -574,7 +617,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
                 <AnimatePresence mode="popLayout">
                   {finishedItems.map(item => (
-                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} />
+                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
                   ))}
                 </AnimatePresence>
               </div>
@@ -604,6 +647,13 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         </div>
       )}
       </main>
+
+      <SeasonTracker
+        item={seasonTrackerItem}
+        isOwner={isOwner}
+        onClose={handleCloseSeasons}
+        onSave={handleSaveSeasons}
+      />
 
       <footer className="mt-auto flex flex-col gap-2 pt-6 text-[9px] font-bold text-neutral-400/50 dark:text-neutral-500/50 uppercase tracking-[0.2em] text-center border-t border-neutral-200/40 dark:border-neutral-800/40">
         <div>Watchly • Share your taste</div>
