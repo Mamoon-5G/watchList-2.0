@@ -59,19 +59,50 @@ export async function searchTMDBOptions(query: string, type: Category): Promise<
   }
 }
 
-export async function getTMDBDetails(id: string, type: Category): Promise<{ imageUrl: string | null; director?: string; leadActor?: string; releaseYear?: string; rating?: number | null }> {
+export function extractWriterFromTMDBData(data: any): string | undefined {
+  const crew: any[] = Array.isArray(data?.credits?.crew) ? data.credits.crew : [];
+  const preferredJobs = ['Writer', 'Screenplay', 'Teleplay', 'Story', 'Novel', 'Series Composition'];
+
+  for (const job of preferredJobs) {
+    const match = crew.find((c) => c?.job === job && c?.name);
+    if (match) return match.name;
+  }
+
+  const writingDeptMatch = crew.find(
+    (c) => c?.department === 'Writing' && c?.job !== 'Lyricist' && c?.name
+  );
+  if (writingDeptMatch) return writingDeptMatch.name;
+
+  return undefined;
+}
+
+export async function getTMDBDetails(
+  id: string,
+  type: Category
+): Promise<{
+  imageUrl: string | null;
+  director?: string;
+  writer?: string;
+  leadActor?: string;
+  releaseYear?: string;
+  rating?: number | null;
+  tmdbRating?: number | null;
+  imdbId?: string | null;
+  originCountries?: string[];
+}> {
   if (!TMDB_API_KEY || !id || type === 'books') return { imageUrl: null };
 
   try {
     const searchType = type === 'movie' ? 'movie' : 'tv';
     
     const response = await axios.get(
-      `${BASE_URL}/${searchType}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits`,
+      `${BASE_URL}/${searchType}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,external_ids`,
       {
         headers: {
           accept: 'application/json',
           Authorization: `Bearer ${TMDB_API_KEY}`
-        }
+        },
+        timeout: 8000,
       }
     );
     
@@ -79,7 +110,13 @@ export async function getTMDBDetails(id: string, type: Category): Promise<{ imag
     
     const imageUrl = data.poster_path ? `https://image.tmdb.org/t/p/w500${data.poster_path}` : null;
     const releaseYear = (data.release_date || data.first_air_date || '').split('-')[0];
-    const rating = data.vote_average ? Math.round(data.vote_average * 10) / 10 : null;
+    const tmdbRating = data.vote_average ? Math.round(data.vote_average * 10) / 10 : null;
+    const imdbId =
+      (typeof data.external_ids?.imdb_id === 'string' && data.external_ids.imdb_id.trim()) ||
+      (typeof data.imdb_id === 'string' && data.imdb_id.trim()) ||
+      null;
+    const originCountries = extractOriginCountries(data);
+    const writer = extractWriterFromTMDBData(data);
     
     let director = undefined;
     let leadActor = undefined;
@@ -98,11 +135,96 @@ export async function getTMDBDetails(id: string, type: Category): Promise<{ imag
       }
     }
     
-    return { imageUrl, director, leadActor, releaseYear, rating };
+    return {
+      imageUrl,
+      director,
+      writer,
+      leadActor,
+      releaseYear,
+      rating: tmdbRating,
+      tmdbRating,
+      imdbId,
+      originCountries,
+    };
   } catch (error) {
     console.error('TMDB details error:', error);
     return { imageUrl: null };
   }
+}
+
+async function searchTMDBMatchCandidates(
+  item: {
+    name: string;
+    type: Category;
+    releaseYear?: string | null;
+    imageUrl?: string | null;
+  },
+  searchType: 'movie' | 'tv',
+  timeoutMs = 6000
+): Promise<{ bestMatch: any | null; rawResults: any[] }> {
+  if (!TMDB_API_KEY || !item.name.trim()) {
+    return { bestMatch: null, rawResults: [] };
+  }
+
+  const primaryQuery = cleanQuery(item.name);
+  const fallbackQuery = primaryQuery
+    .replace(/\b(?:rest|all|remaining|full)\s+seasons?\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  const queries =
+    fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
+  const headers = { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` };
+
+  let rawResults: any[] = [];
+  let activeQuery = primaryQuery;
+
+  for (const q of queries) {
+    const response = await axios.get(
+      `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
+      { headers, timeout: timeoutMs }
+    );
+    if (Array.isArray(response.data?.results) && response.data.results.length > 0) {
+      rawResults = response.data.results;
+      activeQuery = q;
+      break;
+    }
+  }
+
+  if (rawResults.length === 0) {
+    return { bestMatch: null, rawResults: [] };
+  }
+
+  const posterPath = item.imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
+  const targetYear = item.releaseYear?.trim();
+  const normalizedQuery = activeQuery.toLowerCase();
+  const getYear = (entry: any) => String(entry?.release_date || entry?.first_air_date || '').split('-')[0];
+  const getTitle = (entry: any) => String(entry?.title || entry?.name || '').trim().toLowerCase();
+
+  const bestMatch =
+    (posterPath ? rawResults.find((r) => r.poster_path === posterPath) : undefined) ||
+    (targetYear
+      ? rawResults.find((r) => getYear(r) === targetYear && getTitle(r) === normalizedQuery) ||
+        rawResults.find((r) => getYear(r) === targetYear)
+      : undefined) ||
+    rawResults.find((r) => getTitle(r) === normalizedQuery) ||
+    rawResults[0];
+
+  return { bestMatch: bestMatch ?? null, rawResults };
+}
+
+/**
+ * Matches an existing movie or series on TMDB by poster path, release year, and title,
+ * returning its TMDB ID without overwriting existing fields.
+ */
+export async function findTMDBMatchId(item: {
+  name: string;
+  type: Category;
+  releaseYear?: string | null;
+  imageUrl?: string | null;
+}): Promise<number | null> {
+  if (item.type !== 'movie' && item.type !== 'series') return null;
+  const { bestMatch } = await searchTMDBMatchCandidates(item, item.type === 'movie' ? 'movie' : 'tv');
+  return bestMatch?.id ? Number(bestMatch.id) : null;
 }
 
 /**
@@ -120,45 +242,9 @@ export async function resolveTMDBOriginCountries(item: {
   }
 
   const searchType = item.type === 'movie' ? 'movie' : 'tv';
-  const primaryQuery = cleanQuery(item.name);
-  const fallbackQuery = primaryQuery.replace(/\b(?:rest|all|remaining|full)\s+seasons?\b/gi, '').replace(/\s{2,}/g, ' ').trim();
-  const queries = fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
-  const headers = { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` };
 
   try {
-    let results: any[] = [];
-    let activeQuery = primaryQuery;
-
-    for (const q of queries) {
-      const response = await axios.get(
-        `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
-        { headers, timeout: 5000 }
-      );
-      if (Array.isArray(response.data?.results) && response.data.results.length > 0) {
-        results = response.data.results;
-        activeQuery = q;
-        break;
-      }
-    }
-
-    if (results.length === 0) return [];
-
-    const posterPath = item.imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
-    const targetYear = item.releaseYear?.trim();
-    const normalizedQuery = activeQuery.toLowerCase();
-
-    const getYear = (entry: any) => String(entry?.release_date || entry?.first_air_date || '').split('-')[0];
-    const getTitle = (entry: any) => String(entry?.title || entry?.name || '').trim().toLowerCase();
-
-    const bestMatch =
-      (posterPath ? results.find((r) => r.poster_path === posterPath) : undefined) ||
-      (targetYear
-        ? results.find((r) => getYear(r) === targetYear && getTitle(r) === normalizedQuery) ||
-          results.find((r) => getYear(r) === targetYear)
-        : undefined) ||
-      results.find((r) => getTitle(r) === normalizedQuery) ||
-      results[0];
-
+    const { bestMatch } = await searchTMDBMatchCandidates(item, searchType, 5000);
     if (!bestMatch) return [];
 
     if (searchType === 'tv' && Array.isArray(bestMatch.origin_country) && bestMatch.origin_country.length > 0) {
@@ -167,22 +253,16 @@ export async function resolveTMDBOriginCountries(item: {
 
     const detailsRes = await axios.get(
       `${BASE_URL}/${searchType}/${bestMatch.id}?api_key=${TMDB_API_KEY}`,
-      { headers, timeout: 5000 }
+      {
+        headers: { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` },
+        timeout: 5000,
+      }
     );
     return extractOriginCountries(detailsRes.data);
   } catch (error) {
     console.error('TMDB origin country resolution error:', error);
     return null;
   }
-}
-
-export async function searchTMDBImage(query: string, type: 'movie' | 'series' | 'anime' | 'books'): Promise<string | null> {
-  const options = await searchTMDBOptions(query, type);
-  if (options.length > 0 && options[0].id) {
-    const details = await getTMDBDetails(options[0].id, type);
-    return details.imageUrl;
-  }
-  return null;
 }
 
 /**
@@ -233,32 +313,7 @@ export async function findTMDBSeriesMatch(item: {
   releaseYear?: string | null;
   imageUrl?: string | null;
 }): Promise<{ matchedId: number | null; candidates: SearchResult[] }> {
-  if (!TMDB_API_KEY || !item.name.trim()) {
-    return { matchedId: null, candidates: [] };
-  }
-
-  const primaryQuery = cleanQuery(item.name);
-  const fallbackQuery = primaryQuery
-    .replace(/\b(?:rest|all|remaining|full)\s+seasons?\b/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-  const queries = fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
-  const headers = { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` };
-
-  let rawResults: any[] = [];
-  let activeQuery = primaryQuery;
-
-  for (const q of queries) {
-    const response = await axios.get(
-      `${BASE_URL}/search/tv?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
-      { headers, timeout: 8000 }
-    );
-    if (Array.isArray(response.data?.results) && response.data.results.length > 0) {
-      rawResults = response.data.results;
-      activeQuery = q;
-      break;
-    }
-  }
+  const { rawResults } = await searchTMDBMatchCandidates(item, 'tv', 8000);
 
   const candidates: SearchResult[] = rawResults.slice(0, 5).map((r: any) => ({
     id: String(r.id),
@@ -283,7 +338,7 @@ export async function findTMDBSeriesMatch(item: {
   }
 
   const targetYear = item.releaseYear?.trim();
-  const normalizedQuery = activeQuery.toLowerCase();
+  const normalizedQuery = cleanQuery(item.name).toLowerCase();
   if (targetYear) {
     const exactMatches = rawResults.filter((r) => {
       const yr = String(r.first_air_date || '').split('-')[0];

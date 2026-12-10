@@ -26,10 +26,16 @@ export interface WatchlistItem {
   createdAt: number;
   imageUrl?: string | null;
   director?: string | null;
+  writer?: string | null;
   leadActor?: string | null;
   releaseYear?: string | null;
   author?: string | null;
   rating?: number | null;
+  tmdb_rating?: number | null;
+  imdb_rating?: number | null;
+  imdb_id?: string | null;
+  rating_source?: 'tmdb' | 'imdb' | 'anilist' | null;
+  last_rating_sync_at?: number | null;
   seasonTrackingEnabled?: boolean;
   seasons?: Season[];
   tmdbId?: number | null;

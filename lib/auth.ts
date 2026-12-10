@@ -1,4 +1,4 @@
-import { auth, db } from './firebase';
+import { db } from './firebase';
 import { collection, query, where, getDocs, doc, setDoc, getDoc } from 'firebase/firestore';
 
 export async function checkUsernameExists(username: string): Promise<boolean> {

@@ -76,18 +76,6 @@ export async function searchBookOptions(query: string): Promise<SearchResult[]> 
   return results;
 }
 
-export async function getBookDetails(id: string): Promise<{ imageUrl: string | null; author?: string; releaseYear?: string }> {
-  return { imageUrl: null };
-}
-
-export async function searchGoogleBooksImage(query: string): Promise<string | null> {
-  const options = await searchBookOptions(query);
-  if (options.length > 0 && options[0].imageUrl) {
-    return options[0].imageUrl.replace('-S.jpg', '-M.jpg');
-  }
-  return null;
-}
-
 /**
  * Classifies a book/comic entry as ['COMIC'] or ['NOVEL'] using existing image URLs,
  * AniList manga/manhwa metadata, and OpenLibrary subjects.

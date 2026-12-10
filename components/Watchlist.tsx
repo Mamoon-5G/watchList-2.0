@@ -18,7 +18,8 @@ import { WatchlistItem } from './WatchlistItem';
 import { SeasonTracker, SaveSeasonsPayload } from './SeasonTracker';
 import { AddItemComposer } from './AddItemComposer';
 import { ThemeToggle } from './ThemeToggle';
-import { resolveTMDBOriginCountries } from '@/lib/tmdb';
+import { findTMDBMatchId, resolveTMDBOriginCountries } from '@/lib/tmdb';
+import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
 import { resolveBookFormatTags } from '@/lib/books';
 import { toast } from 'sonner';
 import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2 } from 'lucide-react';
@@ -66,6 +67,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   const deleteTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const resolvedCountriesRef = useRef<Record<string, string[]>>({});
   const resolveRunIdRef = useRef(0);
+  const migratedWriterAttemptedRef = useRef<Set<string>>(new Set());
 
   const router = useRouter();
 
@@ -119,7 +121,23 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     return () => unsubscribe();
   }, [profileUid, firebaseError]);
 
-  const handleAdd = async (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null, tmdbId?: number | null, anilistId?: string | null }) => {
+  const handleAdd = async (data: {
+    name: string;
+    type: Category;
+    watched: boolean;
+    imageUrl?: string | null;
+    director?: string | null;
+    writer?: string | null;
+    leadActor?: string | null;
+    releaseYear?: string | null;
+    author?: string | null;
+    rating?: number | null;
+    tmdb_rating?: number | null;
+    imdb_rating?: number | null;
+    imdb_id?: string | null;
+    tmdbId?: number | null;
+    anilistId?: string | null;
+  }) => {
     if (!isOwner) return;
     try {
       const itemsRef = collection(db, 'users', profileUid, 'watchlist');
@@ -130,10 +148,14 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         createdAt: Date.now(),
         imageUrl: data.imageUrl || null,
         director: data.director || null,
+        ...(data.writer !== undefined ? { writer: data.writer || null } : {}),
         leadActor: data.leadActor || null,
         releaseYear: data.releaseYear || null,
         author: data.author || null,
-        rating: data.rating || null,
+        rating: data.tmdb_rating ?? data.rating ?? null,
+        ...(data.tmdb_rating !== undefined ? { tmdb_rating: data.tmdb_rating } : {}),
+        ...(data.imdb_rating !== undefined ? { imdb_rating: data.imdb_rating } : {}),
+        ...(data.imdb_id !== undefined ? { imdb_id: data.imdb_id } : {}),
         ...(data.tmdbId ? { tmdbId: data.tmdbId } : {}),
         ...(data.anilistId ? { anilistId: data.anilistId } : {}),
       });
@@ -354,6 +376,41 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     };
   }, [tabItems, activeTab, firebaseError, loading]);
 
+  // One-time idempotent P-Drama writer backfill for signed-in owner on unmigrated PK series
+  useEffect(() => {
+    if (!isOwner || authLoading || loading || firebaseError) return;
+
+    const unmigratedPDramas = uniqueItems.filter((item) => {
+      if (item.type !== 'series') return false;
+      if (item.writer !== undefined) return false;
+      if (migratedWriterAttemptedRef.current.has(item.id)) return false;
+      return Boolean(resolvedCountries[item.id]?.includes('PK'));
+    });
+
+    if (unmigratedPDramas.length === 0) return;
+
+    (async () => {
+      for (const item of unmigratedPDramas) {
+        migratedWriterAttemptedRef.current.add(item.id);
+        try {
+          const tmdbId = item.tmdbId ?? (await findTMDBMatchId(item));
+          const enriched = await fetchEnrichedMediaMetadata({
+            tmdbId: tmdbId ? String(tmdbId) : null,
+            title: item.name,
+            releaseYear: item.releaseYear,
+            type: 'series',
+          });
+          const patch: Record<string, any> = { writer: enriched.writer ?? null };
+          if (!item.tmdbId && tmdbId) patch.tmdbId = tmdbId;
+          if (!item.imdb_id && enriched.imdb_id) patch.imdb_id = enriched.imdb_id;
+          await updateDoc(doc(db, 'users', profileUid, 'watchlist', item.id), patch);
+        } catch (err) {
+          console.error(`Failed to backfill P-Drama writer for ${item.name}:`, err);
+        }
+      }
+    })();
+  }, [isOwner, authLoading, loading, firebaseError, uniqueItems, resolvedCountries, profileUid]);
+
   const filteredItems = useMemo(() => {
     if (!hasSecondaryFilters(activeTab) || secondaryFilter === 'all') {
       return tabItems;
@@ -529,49 +586,30 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
             
             return (
               <div key={cat} className="space-y-6 sm:space-y-8">
-                <div className="flex items-baseline justify-between border-b border-neutral-200 dark:border-neutral-800 pb-2 sm:pb-4 mb-1 sm:mb-2">
-                  <h2 className="flex items-center gap-2 text-lg sm:text-2xl font-bold capitalize text-neutral-900 dark:text-white">
-                    {cat === 'series' ? <><Tv className="w-6 h-6" /> Series / TV Shows</> : cat === 'movie' ? <><Film className="w-6 h-6" /> Movies</> : cat === 'books' ? <><Book className="w-6 h-6" /> Books & Comics</> : cat === 'anime' ? <><img src="https://static.thenounproject.com/png/straw-hat-pirates-icon-5421603-512.png" alt="Anime" className="w-6 h-6 dark:invert" /> Anime</> : <><Popcorn className="w-6 h-6" /> {cat}</>}
-                  </h2>
-                  <span className="text-neutral-400 dark:text-neutral-500 font-normal text-lg">({catItems.length})</span>
-                </div>
-                
+                <CategoryHeader category={cat} count={catItems.length} />
+
                 {catPending.length > 0 && (
-                  <section>
-                    <div className="flex flex-col gap-2 mb-6">
-                      <div className="inline-flex items-center gap-2 self-start px-2 py-0.5 rounded bg-amber-100/50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-500 border border-amber-500/20 dark:border-amber-500/35">
-                        <div className="w-1.5 h-1.5 rounded-full bg-amber-500"></div>
-                        <h3 className="text-[10px] font-extrabold uppercase tracking-widest">Pending ({catPending.length})</h3>
-                      </div>
-                      <div className="h-[2px] w-full bg-amber-500/30 dark:bg-amber-500/20 rounded-full"></div>
-                    </div>
-                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                      <AnimatePresence mode="popLayout">
-                        {catPending.map(item => (
-                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
-                        ))}
-                      </AnimatePresence>
-                    </div>
-                  </section>
+                  <StatusGridSection
+                    status="pending"
+                    items={catPending}
+                    isOwner={isOwner}
+                    resolvedCountries={resolvedCountries}
+                    onToggle={handleToggle}
+                    onDelete={handleDelete}
+                    onOpenSeasons={handleOpenSeasons}
+                  />
                 )}
-                
+
                 {catFinished.length > 0 && (
-                  <section>
-                    <div className="flex flex-col gap-2 mb-6">
-                      <div className="inline-flex items-center gap-2 self-start px-2 py-0.5 rounded bg-emerald-100/50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-500 border border-emerald-500/20 dark:border-emerald-500/35">
-                        <div className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>
-                        <h3 className="text-[10px] font-extrabold uppercase tracking-widest">Finished ({catFinished.length})</h3>
-                      </div>
-                      <div className="h-[2px] w-full bg-emerald-500/30 dark:bg-emerald-500/20 rounded-full"></div>
-                    </div>
-                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                      <AnimatePresence mode="popLayout">
-                        {catFinished.map(item => (
-                          <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
-                        ))}
-                      </AnimatePresence>
-                    </div>
-                  </section>
+                  <StatusGridSection
+                    status="finished"
+                    items={catFinished}
+                    isOwner={isOwner}
+                    resolvedCountries={resolvedCountries}
+                    onToggle={handleToggle}
+                    onDelete={handleDelete}
+                    onOpenSeasons={handleOpenSeasons}
+                  />
                 )}
               </div>
             );
@@ -579,49 +617,30 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         </div>
       ) : (
         <div className="space-y-8 sm:space-y-12">
-          <div className="flex items-baseline justify-between border-b border-neutral-200 dark:border-neutral-800 pb-2 sm:pb-4 mb-1 sm:mb-2">
-            <h2 className="flex items-center gap-2 text-lg sm:text-2xl font-bold capitalize text-neutral-900 dark:text-white">
-              {activeTab === 'series' ? <><Tv className="w-6 h-6" /> Series / TV Shows</> : activeTab === 'movie' ? <><Film className="w-6 h-6" /> Movies</> : activeTab === 'books' ? <><Book className="w-6 h-6" /> Books & Comics</> : activeTab === 'anime' ? <><img src="https://static.thenounproject.com/png/straw-hat-pirates-icon-5421603-512.png" alt="Anime" className="w-6 h-6 dark:invert" /> Anime</> : <><Popcorn className="w-6 h-6" /> {activeTab}</>}
-            </h2>
-            <span className="text-neutral-400 dark:text-neutral-500 font-normal text-lg">({filteredItems.length})</span>
-          </div>
+          <CategoryHeader category={activeTab} count={filteredItems.length} />
 
           {pendingItems.length > 0 && (
-            <section>
-              <div className="flex flex-col gap-2 mb-6">
-                <div className="inline-flex items-center gap-2 self-start px-2 py-0.5 rounded bg-amber-100/50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-500 border border-amber-500/20 dark:border-amber-500/35">
-                  <div className="w-1.5 h-1.5 rounded-full bg-amber-500"></div>
-                  <h2 className="text-[10px] font-extrabold uppercase tracking-widest">Pending ({pendingItems.length})</h2>
-                </div>
-                <div className="h-[2px] w-full bg-amber-500/30 dark:bg-amber-500/20 rounded-full"></div>
-              </div>
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                <AnimatePresence mode="popLayout">
-                  {pendingItems.map(item => (
-                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
-                  ))}
-                </AnimatePresence>
-              </div>
-            </section>
+            <StatusGridSection
+              status="pending"
+              items={pendingItems}
+              isOwner={isOwner}
+              resolvedCountries={resolvedCountries}
+              onToggle={handleToggle}
+              onDelete={handleDelete}
+              onOpenSeasons={handleOpenSeasons}
+            />
           )}
 
           {finishedItems.length > 0 && (
-            <section>
-              <div className="flex flex-col gap-2 mb-6">
-                <div className="inline-flex items-center gap-2 self-start px-2 py-0.5 rounded bg-emerald-100/50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-500 border border-emerald-500/20 dark:border-emerald-500/35">
-                  <div className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>
-                  <h2 className="text-[10px] font-extrabold uppercase tracking-widest">Finished ({finishedItems.length})</h2>
-                </div>
-                <div className="h-[2px] w-full bg-emerald-500/30 dark:bg-emerald-500/20 rounded-full"></div>
-              </div>
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                <AnimatePresence mode="popLayout">
-                  {finishedItems.map(item => (
-                    <WatchlistItem key={item.id} item={item} isOwner={isOwner} onToggle={handleToggle} onDelete={handleDelete} onOpenSeasons={handleOpenSeasons} />
-                  ))}
-                </AnimatePresence>
-              </div>
-            </section>
+            <StatusGridSection
+              status="finished"
+              items={finishedItems}
+              isOwner={isOwner}
+              resolvedCountries={resolvedCountries}
+              onToggle={handleToggle}
+              onDelete={handleDelete}
+              onOpenSeasons={handleOpenSeasons}
+            />
           )}
         </div>
       )}
@@ -674,17 +693,96 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   );
 }
 
-function TabButton({ active, onClick, label }: { active: boolean, onClick: () => void, label: string }) {
+function CategoryHeader({ category, count }: { category: Category; count: number }) {
   return (
-    <button
-      onClick={onClick}
-      className={`px-5 py-2 rounded-xl text-sm font-bold whitespace-nowrap transition-colors ${
-        active 
-          ? 'bg-indigo-500 text-white shadow-sm' 
-          : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
-      }`}
-    >
-      {label}
-    </button>
+    <div className="flex items-baseline justify-between border-b border-neutral-200 dark:border-neutral-800 pb-2 sm:pb-4 mb-1 sm:mb-2">
+      <h2 className="flex items-center gap-2 text-lg sm:text-2xl font-bold capitalize text-neutral-900 dark:text-white">
+        {category === 'series' ? (
+          <>
+            <Tv className="w-6 h-6" /> Series / TV Shows
+          </>
+        ) : category === 'movie' ? (
+          <>
+            <Film className="w-6 h-6" /> Movies
+          </>
+        ) : category === 'books' ? (
+          <>
+            <Book className="w-6 h-6" /> Books &amp; Comics
+          </>
+        ) : category === 'anime' ? (
+          <>
+            <img
+              src="https://static.thenounproject.com/png/straw-hat-pirates-icon-5421603-512.png"
+              alt="Anime"
+              className="w-6 h-6 dark:invert"
+            />{' '}
+            Anime
+          </>
+        ) : (
+          <>
+            <Popcorn className="w-6 h-6" /> {category}
+          </>
+        )}
+      </h2>
+      <span className="text-neutral-400 dark:text-neutral-500 font-normal text-lg">({count})</span>
+    </div>
+  );
+}
+
+function StatusGridSection({
+  status,
+  items,
+  isOwner,
+  resolvedCountries,
+  onToggle,
+  onDelete,
+  onOpenSeasons,
+}: {
+  status: 'pending' | 'finished';
+  items: WatchlistItemType[];
+  isOwner: boolean;
+  resolvedCountries: Record<string, string[]>;
+  onToggle: (id: string, current: boolean) => void;
+  onDelete: (id: string, name?: string) => void;
+  onOpenSeasons: (item: WatchlistItemType) => void;
+}) {
+  const isPending = status === 'pending';
+  return (
+    <section>
+      <div className="flex flex-col gap-2 mb-6">
+        <div
+          className={`inline-flex items-center gap-2 self-start px-2 py-0.5 rounded border ${
+            isPending
+              ? 'bg-amber-100/50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-500 border-amber-500/20 dark:border-amber-500/35'
+              : 'bg-emerald-100/50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-500 border-emerald-500/20 dark:border-emerald-500/35'
+          }`}
+        >
+          <div className={`w-1.5 h-1.5 rounded-full ${isPending ? 'bg-amber-500' : 'bg-emerald-500'}`}></div>
+          <h3 className="text-[10px] font-extrabold uppercase tracking-widest">
+            {isPending ? 'Pending' : 'Finished'} ({items.length})
+          </h3>
+        </div>
+        <div
+          className={`h-[2px] w-full rounded-full ${
+            isPending ? 'bg-amber-500/30 dark:bg-amber-500/20' : 'bg-emerald-500/30 dark:bg-emerald-500/20'
+          }`}
+        ></div>
+      </div>
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+        <AnimatePresence mode="popLayout">
+          {items.map((item) => (
+            <WatchlistItem
+              key={item.id}
+              item={item}
+              isOwner={isOwner}
+              isPDrama={item.type === 'series' && Boolean(resolvedCountries[item.id]?.includes('PK') || item.writer)}
+              onToggle={onToggle}
+              onDelete={onDelete}
+              onOpenSeasons={onOpenSeasons}
+            />
+          ))}
+        </AnimatePresence>
+      </div>
+    </section>
   );
 }

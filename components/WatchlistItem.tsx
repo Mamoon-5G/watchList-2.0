@@ -9,15 +9,21 @@ import { motion } from 'motion/react';
 interface WatchlistItemProps {
   item: WatchlistItemType;
   isOwner: boolean;
+  isPDrama?: boolean;
   onToggle: (id: string, current: boolean) => void;
   onDelete: (id: string, name?: string) => void;
   onOpenSeasons?: (item: WatchlistItemType) => void;
 }
 
-export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, onToggle, onDelete, onOpenSeasons }: WatchlistItemProps) {
+export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, isPDrama = false, onToggle, onDelete, onOpenSeasons }: WatchlistItemProps) {
   const [imgError, setImgError] = useState(false);
   const canTrackSeasons = supportsSeasonTracking(item.type);
   const seasonProgress = getSeasonProgress(item);
+  const showPDramaWriter = item.type === 'series' && (isPDrama || Boolean(item.writer));
+  const isMovieOrSeries = item.type === 'movie' || item.type === 'series';
+  const displayRating = isMovieOrSeries
+    ? (item.imdb_rating ?? item.tmdb_rating ?? item.rating ?? null)
+    : (item.type === 'anime' ? (item.rating ?? null) : null);
 
   const getIcon = () => {
     switch (item.type as string) {
@@ -106,13 +112,13 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
             {item.name}
           </h3>
           
-          {(isOwner || (item.type !== 'anime' && (item.director || item.leadActor || item.author)) || item.releaseYear) && (
+          {(isOwner || (item.type !== 'anime' && (item.director || item.writer || item.leadActor || item.author)) || item.releaseYear) && (
             <div className="flex flex-col space-y-1 text-xs text-neutral-500 dark:text-neutral-400 font-normal pt-1 leading-tight">
               <div className="flex items-center justify-between gap-2 min-h-[28px]">
                 <span className="text-neutral-500 dark:text-neutral-400 font-normal">
                   {[
                     item.releaseYear,
-                    (item.type !== 'books' && (item.type as string) !== 'comics' && item.rating) ? `${item.rating}⭐` : null
+                    displayRating !== null ? `${displayRating}⭐` : null
                   ].filter(Boolean).join('   ·  ')}
                 </span>
                 {isOwner && (
@@ -152,7 +158,13 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
                   <span className="text-neutral-600 dark:text-neutral-300">{item.author}</span>
                 </span>
               )}
-              {item.type !== 'anime' && item.director && (
+              {item.type !== 'anime' && showPDramaWriter && item.writer && (
+                <span className="truncate">
+                  <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">Writer</span>
+                  <span className="text-neutral-600 dark:text-neutral-300">{item.writer}</span>
+                </span>
+              )}
+              {item.type !== 'anime' && !showPDramaWriter && item.director && (
                 <span className="truncate">
                   <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">Dir</span>
                   <span className="text-neutral-600 dark:text-neutral-300">{item.director}</span>

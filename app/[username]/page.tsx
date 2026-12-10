@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams } from 'next/navigation';
 import { db } from '@/lib/firebase';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { Watchlist } from '@/components/Watchlist';
@@ -11,7 +11,6 @@ import Link from 'next/link';
 export default function UserWatchlistPage() {
   const params = useParams();
   const username = params.username as string;
-  const router = useRouter();
   
   const [uid, setUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);

@@ -6,11 +6,28 @@ import { Send, X, Search, Loader2 } from 'lucide-react';
 import { Category, SearchResult } from '@/lib/types';
 import { motion, AnimatePresence } from 'motion/react';
 import { searchTMDBOptions, getTMDBDetails } from '@/lib/tmdb';
-import { searchBookOptions, getBookDetails } from '@/lib/books';
+import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
+import { searchBookOptions } from '@/lib/books';
 import { searchAniListOptions } from '@/lib/anilist';
 
 interface AddItemComposerProps {
-  onAdd: (data: { name: string, type: Category, watched: boolean, imageUrl?: string | null, director?: string | null, leadActor?: string | null, releaseYear?: string | null, author?: string | null, rating?: number | null, tmdbId?: number | null, anilistId?: string | null }) => void;
+  onAdd: (data: {
+    name: string;
+    type: Category;
+    watched: boolean;
+    imageUrl?: string | null;
+    director?: string | null;
+    writer?: string | null;
+    leadActor?: string | null;
+    releaseYear?: string | null;
+    author?: string | null;
+    rating?: number | null;
+    tmdb_rating?: number | null;
+    imdb_rating?: number | null;
+    imdb_id?: string | null;
+    tmdbId?: number | null;
+    anilistId?: string | null;
+  }) => void;
   activeTab: Category | 'all';
 }
 
@@ -110,15 +127,49 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
       }
     }
 
-    let metadata = { imageUrl: targetOption?.imageUrl || null, director: undefined as string | undefined, leadActor: undefined as string | undefined, releaseYear: targetOption?.releaseYear || null, author: targetOption?.author || null, rating: targetOption?.rating || null };
-    
-    if (targetOption) {
+    let metadata = {
+      imageUrl: targetOption?.imageUrl || null,
+      director: undefined as string | undefined | null,
+      writer: undefined as string | undefined | null,
+      leadActor: undefined as string | undefined | null,
+      releaseYear: targetOption?.releaseYear || null,
+      author: targetOption?.author || null,
+      rating: targetOption?.rating || null,
+      tmdb_rating: null as number | null,
+      imdb_rating: null as number | null,
+      imdb_id: null as string | null,
+    };
+
+    if (type === 'movie' || type === 'series') {
+      const detailsType =
+        targetOption && (targetOption.type === 'movie' || targetOption.type === 'series')
+          ? targetOption.type
+          : type;
+      const enriched = await fetchEnrichedMediaMetadata({
+        tmdbId: targetOption?.id ?? null,
+        title: name.trim(),
+        releaseYear: metadata.releaseYear,
+        type: detailsType,
+        fallbackRating: targetOption?.rating ?? null,
+      });
+      if (enriched.imageUrl) metadata.imageUrl = enriched.imageUrl;
+      metadata.director = enriched.director;
+      metadata.writer = enriched.writer;
+      metadata.leadActor = enriched.leadActor;
+      metadata.releaseYear = enriched.releaseYear || metadata.releaseYear;
+      metadata.tmdb_rating = enriched.tmdb_rating;
+      metadata.imdb_rating = enriched.imdb_rating;
+      metadata.imdb_id = enriched.imdb_id;
+      metadata.rating = enriched.tmdb_rating ?? metadata.rating;
+    } else if (targetOption) {
       if (type !== 'books' && targetOption.source !== 'AniList') {
         const details = await getTMDBDetails(targetOption.id, type);
         if (details.imageUrl) metadata.imageUrl = details.imageUrl;
         metadata.director = details.director;
         metadata.leadActor = details.leadActor;
         metadata.releaseYear = details.releaseYear || metadata.releaseYear;
+        metadata.tmdb_rating = details.tmdbRating ?? metadata.rating;
+        metadata.rating = details.tmdbRating ?? metadata.rating;
       } else {
         if (targetOption.imageUrl) {
           if (targetOption.source === 'Open Library') {
@@ -145,10 +196,14 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
       watched: status === 'finished',
       imageUrl: metadata.imageUrl || null,
       director: metadata.director || null,
+      writer: metadata.writer || null,
       leadActor: metadata.leadActor || null,
       releaseYear: metadata.releaseYear || null,
       author: metadata.author || null,
       rating: metadata.rating || null,
+      tmdb_rating: metadata.tmdb_rating,
+      imdb_rating: metadata.imdb_rating,
+      imdb_id: metadata.imdb_id,
       tmdbId,
       anilistId,
     });
