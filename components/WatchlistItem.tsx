@@ -114,42 +114,26 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
           
           {(isOwner || (item.type !== 'anime' && (item.director || item.writer || item.leadActor || item.author)) || item.releaseYear) && (
             <div className="flex flex-col space-y-1 text-xs text-neutral-500 dark:text-neutral-400 font-normal pt-1 leading-tight">
-              <div className="flex items-center justify-between gap-2 min-h-[28px]">
-                <span className="text-neutral-500 dark:text-neutral-400 font-normal">
+              <div className="flex items-center justify-between gap-2 min-h-[24px]">
+                <span className="text-neutral-500 dark:text-neutral-400 font-normal truncate">
                   {[
                     item.releaseYear,
                     displayRating !== null ? `${displayRating}⭐` : null
                   ].filter(Boolean).join('   ·  ')}
                 </span>
                 {isOwner && (
-                  <div className="flex items-center gap-0.5 shrink-0 z-20 md:hidden">
-                    {canTrackSeasons && !seasonProgress && onOpenSeasons && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenSeasons(item);
-                        }}
-                        className="p-1 rounded-lg text-neutral-400 hover:text-indigo-500 hover:bg-indigo-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
-                        title="Track seasons"
-                        aria-label="Track seasons"
-                      >
-                        <Layers className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDelete(item.id, item.name);
-                      }}
-                      className="p-1 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
-                      title="Delete item"
-                      aria-label="Delete item"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDelete(item.id, item.name);
+                    }}
+                    className="p-1 -mr-1 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 md:opacity-60 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer shrink-0 z-20"
+                    title="Delete item"
+                    aria-label="Delete item"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 )}
               </div>
               {item.type !== 'anime' && item.author && (
@@ -158,18 +142,17 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
                   <span className="text-neutral-600 dark:text-neutral-300">{item.author}</span>
                 </span>
               )}
-              {item.type !== 'anime' && showPDramaWriter && item.writer && (
+              {item.type !== 'anime' && showPDramaWriter && item.writer ? (
                 <span className="truncate">
                   <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">Writer</span>
                   <span className="text-neutral-600 dark:text-neutral-300">{item.writer}</span>
                 </span>
-              )}
-              {item.type !== 'anime' && !showPDramaWriter && item.director && (
+              ) : item.type !== 'anime' && item.director ? (
                 <span className="truncate">
                   <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">Dir</span>
                   <span className="text-neutral-600 dark:text-neutral-300">{item.director}</span>
                 </span>
-              )}
+              ) : null}
               {item.type !== 'anime' && item.leadActor && (
                 <span className="truncate">
                   <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">With</span>
@@ -180,74 +163,61 @@ export const WatchlistItem = React.memo(function WatchlistItem({ item, isOwner, 
           )}
         </div>
 
-        {/* Compact Season Progress Indicator */}
-        {seasonProgress && onOpenSeasons && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenSeasons(item);
-            }}
-            className={`mt-auto w-full text-left pt-1 group/seasons cursor-pointer ${isOwner ? 'md:pr-7' : ''}`}
-            title={isOwner ? 'Manage seasons' : 'View seasons'}
-          >
-            <div className="flex items-center gap-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 group-hover/seasons:text-indigo-500 dark:group-hover/seasons:text-indigo-400 transition-colors">
-              <span className="truncate">
-                {[
-                  `${seasonProgress.watchedCount}/${seasonProgress.totalCount} watched`,
-                  seasonProgress.watchingCount > 0 ? `${seasonProgress.watchingCount} watching` : null,
-                  seasonProgress.skippedCount > 0 ? `${seasonProgress.skippedCount} skipped` : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </span>
-            </div>
-            <div className="mt-1 h-1 w-full rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden flex">
-              {seasonProgress.watchedPercentage > 0 && (
-                <div
-                  className="h-full bg-emerald-500 transition-all duration-300"
-                  style={{ width: `${seasonProgress.watchedPercentage}%` }}
-                />
-              )}
-              {seasonProgress.watchingPercentage > 0 && (
-                <div
-                  className="h-full bg-indigo-500 transition-all duration-300"
-                  style={{ width: `${seasonProgress.watchingPercentage}%` }}
-                />
-              )}
-            </div>
-          </button>
-        )}
-
-        {/* Absolute Action Buttons for PC screen */}
-        {isOwner && (
-          <div className="absolute bottom-3 right-3 z-20 hidden md:flex items-center gap-0.5">
-            {canTrackSeasons && !seasonProgress && onOpenSeasons && (
+        {/* Balanced Season Tracking Footer (Series & Anime) */}
+        {canTrackSeasons && onOpenSeasons && (seasonProgress || isOwner) && (
+          <div className="mt-auto pt-2.5 border-t border-neutral-100 dark:border-white/[0.06]">
+            {seasonProgress ? (
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenSeasons(item);
                 }}
-                className="p-1.5 rounded-lg text-neutral-400 hover:text-indigo-500 hover:bg-indigo-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
+                className="w-full min-h-[26px] flex flex-col justify-between text-left group/seasons cursor-pointer"
+                title={isOwner ? 'Manage seasons' : 'View seasons'}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] leading-4 font-medium text-neutral-600 dark:text-neutral-300 group-hover/seasons:text-indigo-500 dark:group-hover/seasons:text-indigo-400 transition-colors">
+                  <span className="truncate">
+                    {[
+                      `${seasonProgress.watchedCount}/${seasonProgress.totalCount} watched`,
+                      seasonProgress.watchingCount > 0 ? `${seasonProgress.watchingCount} watching` : null,
+                      seasonProgress.skippedCount > 0 ? `${seasonProgress.skippedCount} skipped` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                  <Layers className="w-3 h-3 shrink-0 opacity-60 group-hover/seasons:opacity-100 transition-opacity" />
+                </div>
+                <div className="mt-1.5 h-1 w-full rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden flex">
+                  {seasonProgress.watchedPercentage > 0 && (
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-300"
+                      style={{ width: `${seasonProgress.watchedPercentage}%` }}
+                    />
+                  )}
+                  {seasonProgress.watchingPercentage > 0 && (
+                    <div
+                      className="h-full bg-indigo-500 transition-all duration-300"
+                      style={{ width: `${seasonProgress.watchingPercentage}%` }}
+                    />
+                  )}
+                </div>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSeasons(item);
+                }}
+                className="w-full min-h-[26px] flex items-center justify-between gap-2 text-[11px] leading-4 font-medium text-neutral-400 dark:text-neutral-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer group/seasons"
                 title="Track seasons"
                 aria-label="Track seasons"
               >
-                <Layers className="w-4 h-4" />
+                <span className="truncate">Track seasons</span>
+                <Layers className="w-3.5 h-3.5 shrink-0 opacity-70 group-hover/seasons:opacity-100 transition-opacity" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete(item.id, item.name);
-              }}
-              className="p-1.5 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer"
-              title="Delete item"
-              aria-label="Delete item"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
           </div>
         )}
       </div>

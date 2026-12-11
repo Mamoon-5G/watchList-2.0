@@ -401,6 +401,9 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
             type: 'series',
           });
           const patch: Record<string, any> = { writer: enriched.writer ?? null };
+          if (!enriched.writer && !item.director && enriched.director) {
+            patch.director = enriched.director;
+          }
           if (!item.tmdbId && tmdbId) patch.tmdbId = tmdbId;
           if (!item.imdb_id && enriched.imdb_id) patch.imdb_id = enriched.imdb_id;
           await updateDoc(doc(db, 'users', profileUid, 'watchlist', item.id), patch);

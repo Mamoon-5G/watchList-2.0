@@ -92,14 +92,14 @@ export async function fetchEnrichedMediaMetadata(params: {
       if (!imdbId && omdb.imdbId) imdbId = omdb.imdbId;
       if (!leadActor && omdb.leadActor) leadActor = omdb.leadActor;
       if (isPDrama && !writer && omdb.writer) writer = omdb.writer;
-      if (!isPDrama && !director && omdb.director) director = omdb.director;
+      if (!director && omdb.director) director = omdb.director;
       imdbRating = omdb.imdbRating ?? null;
     }
   }
 
   return {
     imageUrl,
-    director: isPDrama ? null : director,
+    director: isPDrama && writer ? null : director,
     writer: isPDrama ? writer : null,
     leadActor,
     releaseYear,
