@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import axios from 'axios';
+import { fromFirestoreFields } from './firestoreDecode';
 
 export interface ServiceAccountConfig {
   projectId: string;
@@ -54,34 +55,6 @@ function base64UrlEncode(input: string | Buffer): string {
     .replace(/=/g, '')
     .replace(/\+/g, '-')
     .replace(/\//g, '_');
-}
-
-function fromFirestoreValue(val: any): any {
-  if (!val || typeof val !== 'object') return null;
-  if ('nullValue' in val) return null;
-  if ('stringValue' in val) return val.stringValue;
-  if ('booleanValue' in val) return Boolean(val.booleanValue);
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('timestampValue' in val) return Date.parse(val.timestampValue);
-  if ('arrayValue' in val) {
-    return Array.isArray(val.arrayValue?.values)
-      ? val.arrayValue.values.map(fromFirestoreValue)
-      : [];
-  }
-  if ('mapValue' in val) {
-    return fromFirestoreFields(val.mapValue?.fields);
-  }
-  return null;
-}
-
-function fromFirestoreFields(fields: Record<string, any> | undefined): Record<string, any> {
-  const out: Record<string, any> = {};
-  if (!fields) return out;
-  for (const [k, v] of Object.entries(fields)) {
-    out[k] = fromFirestoreValue(v);
-  }
-  return out;
 }
 
 function toFirestoreValue(val: any): any {

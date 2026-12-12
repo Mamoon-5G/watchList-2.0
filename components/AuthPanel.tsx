@@ -15,33 +15,49 @@ export function AuthPanel() {
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
   const [loading, setLoading] = useState(false);
-  const [authLoading, setAuthLoading] = useState(true);
   const [firebaseError, setFirebaseError] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const router = useRouter();
 
   useEffect(() => {
-    if (process.env.NEXT_PUBLIC_FIREBASE_API_KEY === 'mock-api-key' || !process.env.NEXT_PUBLIC_FIREBASE_API_KEY) {
+    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+    if (!apiKey || apiKey === 'mock-api-key') {
       setFirebaseError(true);
-      setAuthLoading(false);
       return;
     }
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (user) {
+      if (!user) {
         try {
-          const uname = await getUsernameByUid(user.uid);
-          if (uname) {
-            router.push(`/${uname}`);
-          } else {
-            setAuthLoading(false);
-          }
-        } catch (err) {
-          console.error("Error fetching user profile:", err);
-          setAuthLoading(false);
+          window.localStorage.removeItem('watchly_auth_username');
+        } catch {
+          // Ignore storage restrictions
         }
-      } else {
-        setAuthLoading(false);
+        return;
+      }
+
+      try {
+        const cachedUsername = window.localStorage.getItem('watchly_auth_username');
+        if (cachedUsername) {
+          router.replace(`/${cachedUsername}`);
+          return;
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+
+      try {
+        const uname = await getUsernameByUid(user.uid);
+        if (uname) {
+          try {
+            window.localStorage.setItem('watchly_auth_username', uname);
+          } catch {
+            // Ignore storage restrictions
+          }
+          router.replace(`/${uname}`);
+        }
+      } catch (err) {
+        console.error('Error fetching user profile:', err);
       }
     });
     return () => unsubscribe();
@@ -57,13 +73,17 @@ export function AuthPanel() {
         const userCredential = await signInWithEmailAndPassword(auth, email, password);
         const uname = await getUsernameByUid(userCredential.user.uid);
         if (uname) {
+          try {
+            window.localStorage.setItem('watchly_auth_username', uname);
+          } catch {
+            // Ignore storage restrictions
+          }
           toast.success('Logged in successfully!');
           router.push(`/${uname}`);
         } else {
           setErrorMessage('User profile not found. Please contact support.');
         }
       } else {
-        // Validation
         const cleanUsername = username.trim().toLowerCase();
         if (cleanUsername.includes(' ')) {
           setErrorMessage('Username cannot contain spaces.');
@@ -75,7 +95,7 @@ export function AuthPanel() {
           setLoading(false);
           return;
         }
-        
+
         const exists = await checkUsernameExists(cleanUsername);
         if (exists) {
           setErrorMessage('Username is already taken.');
@@ -85,6 +105,11 @@ export function AuthPanel() {
 
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
         await createUserDocument(userCredential.user.uid, cleanUsername);
+        try {
+          window.localStorage.setItem('watchly_auth_username', cleanUsername);
+        } catch {
+          // Ignore storage restrictions
+        }
         toast.success('Account created successfully!');
         router.push(`/${cleanUsername}`);
       }
@@ -103,14 +128,6 @@ export function AuthPanel() {
       setLoading(false);
     }
   };
-
-  if (authLoading) {
-    return (
-      <div className="flex justify-center p-8">
-        <Loader2 className="w-8 h-8 animate-spin text-neutral-400" />
-      </div>
-    );
-  }
 
   if (firebaseError) {
     return (

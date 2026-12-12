@@ -6,13 +6,14 @@ import dynamic from 'next/dynamic';
 import { db, auth } from '@/lib/firebase';
 import { collection, query, orderBy, onSnapshot, addDoc, updateDoc, doc, deleteDoc } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { Category, WatchlistItem as WatchlistItemType } from '@/lib/types';
+import { Category, CustomCountryFilter, CustomFiltersMap, WatchlistItem as WatchlistItemType } from '@/lib/types';
 import {
   SecondaryFilter,
   SECONDARY_FILTER_OPTIONS,
   hasSecondaryFilters,
   matchesSecondaryFilter,
   getSecondaryFilterLabel,
+  sanitizeCustomFilters,
 } from '@/lib/filters';
 import { serializeSeasonsForFirestore } from '@/lib/seasonUtils';
 import { WatchlistItem } from './WatchlistItem';
@@ -22,7 +23,7 @@ import { findTMDBMatchId, resolveTMDBOriginCountries } from '@/lib/tmdb';
 import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
 import { resolveBookFormatTags } from '@/lib/books';
 import { toast } from 'sonner';
-import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2 } from 'lucide-react';
+import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2, Plus, X } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 
 const AddItemComposer = dynamic(
@@ -32,6 +33,11 @@ const AddItemComposer = dynamic(
 
 const SeasonTracker = dynamic(
   () => import('./SeasonTracker').then((mod) => mod.SeasonTracker),
+  { ssr: false }
+);
+
+const CountryFilterModal = dynamic(
+  () => import('./CountryFilterModal').then((mod) => mod.CountryFilterModal),
   { ssr: false }
 );
 
@@ -75,15 +81,27 @@ function writeOriginCache(cache: Record<string, string[]>) {
   }
 }
 
-export function Watchlist({ profileUid, profileUsername }: { profileUid: string; profileUsername: string }) {
-  const [items, setItems] = useState<WatchlistItemType[]>([]);
-  const [loading, setLoading] = useState(true);
+export function Watchlist({
+  profileUid,
+  profileUsername,
+  initialItems,
+  initialCustomFilters,
+}: {
+  profileUid: string;
+  profileUsername: string;
+  initialItems?: WatchlistItemType[];
+  initialCustomFilters?: CustomFiltersMap;
+}) {
+  const [items, setItems] = useState<WatchlistItemType[]>(initialItems ?? []);
+  const [loading, setLoading] = useState(initialItems === undefined);
   const [isOwner, setIsOwner] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [firebaseError, setFirebaseError] = useState(false);
 
   const [activeTab, setActiveTab] = useState<Category | 'all'>('all');
   const [secondaryFilter, setSecondaryFilter] = useState<SecondaryFilter>('all');
+  const [customFilters, setCustomFilters] = useState<CustomFiltersMap>(initialCustomFilters ?? {});
+  const [isAddFilterOpen, setIsAddFilterOpen] = useState(false);
   const [resolvedCountries, setResolvedCountries] = useState<Record<string, string[]>>({});
   const [isResolvingCountries, setIsResolvingCountries] = useState(false);
   const [seasonTrackerItemId, setSeasonTrackerItemId] = useState<string | null>(null);
@@ -130,17 +148,38 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
   useEffect(() => {
     if (firebaseError) return;
 
+    // Show locally cached items immediately only when SSR prefetch was unavailable
+    if (initialItems === undefined && typeof window !== 'undefined') {
+      try {
+        const cachedRaw = window.localStorage.getItem(`watchly_items_v1_${profileUid}`);
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          if (Array.isArray(parsed)) {
+            setItems(parsed);
+            setLoading(false);
+          }
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
+
     const watchlistQuery = query(
       collection(db, 'users', profileUid, 'watchlist'),
       orderBy('createdAt', 'desc')
     );
 
-    const unsubscribe = onSnapshot(
+    const unsubscribeList = onSnapshot(
       watchlistQuery,
       (snapshot) => {
         const docs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as WatchlistItemType));
         setItems(docs);
         setLoading(false);
+        try {
+          window.localStorage.setItem(`watchly_items_v1_${profileUid}`, JSON.stringify(docs));
+        } catch {
+          // Ignore storage quota errors on very large lists
+        }
       },
       (error) => {
         console.error('Firestore error:', error);
@@ -149,8 +188,23 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
       }
     );
 
-    return () => unsubscribe();
-  }, [profileUid, firebaseError]);
+    const unsubscribeUser = onSnapshot(
+      doc(db, 'users', profileUid),
+      (userSnap) => {
+        if (userSnap.exists()) {
+          setCustomFilters(sanitizeCustomFilters(userSnap.data()?.customFilters));
+        }
+      },
+      (err) => {
+        console.error('Failed to subscribe to user filters:', err);
+      }
+    );
+
+    return () => {
+      unsubscribeList();
+      unsubscribeUser();
+    };
+  }, [profileUid, firebaseError, initialItems]);
 
   const handleAdd = async (data: {
     name: string;
@@ -294,10 +348,64 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
   };
 
   const handleLogout = async () => {
+    try {
+      window.localStorage.removeItem('watchly_auth_username');
+    } catch {
+      // Ignore storage restrictions
+    }
     await signOut(auth);
     toast.success('Logged out');
     router.push('/');
   };
+
+  const activeCategoryCustomFilters = useMemo<ReadonlyArray<CustomCountryFilter>>(() => {
+    if (activeTab === 'movie') return customFilters.movie ?? [];
+    if (activeTab === 'series') return customFilters.series ?? [];
+    return [];
+  }, [activeTab, customFilters]);
+
+  const handleAddCustomFilter = useCallback(
+    async (newFilter: CustomCountryFilter) => {
+      if (!isOwner || (activeTab !== 'movie' && activeTab !== 'series')) return;
+      const existingList = activeTab === 'movie' ? (customFilters.movie ?? []) : (customFilters.series ?? []);
+      const nextList = [...existingList, newFilter];
+      try {
+        await updateDoc(doc(db, 'users', profileUid), {
+          [`customFilters.${activeTab}`]: nextList,
+        });
+        setCustomFilters((prev) => ({ ...prev, [activeTab]: nextList }));
+        setSecondaryFilter(newFilter.id as SecondaryFilter);
+        toast.success(`Added "${newFilter.label}" tab`);
+      } catch (err) {
+        console.error('Failed to save custom category:', err);
+        toast.error('Failed to save category.');
+        throw err;
+      }
+    },
+    [isOwner, activeTab, customFilters, profileUid]
+  );
+
+  const handleRemoveCustomFilter = useCallback(
+    async (filterId: string, label: string) => {
+      if (!isOwner || (activeTab !== 'movie' && activeTab !== 'series')) return;
+      const existingList = activeTab === 'movie' ? (customFilters.movie ?? []) : (customFilters.series ?? []);
+      const nextList = existingList.filter((f) => f.id !== filterId);
+      try {
+        await updateDoc(doc(db, 'users', profileUid), {
+          [`customFilters.${activeTab}`]: nextList,
+        });
+        setCustomFilters((prev) => ({ ...prev, [activeTab]: nextList }));
+        if (secondaryFilter === filterId) {
+          setSecondaryFilter('all');
+        }
+        toast.success(`Removed "${label}"`);
+      } catch (err) {
+        console.error('Failed to remove custom category:', err);
+        toast.error('Failed to remove category.');
+      }
+    },
+    [isOwner, activeTab, customFilters, profileUid, secondaryFilter]
+  );
 
   const uniqueItems = useMemo(() => {
     const seen = new Set<string>();
@@ -449,9 +557,14 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
       return tabItems;
     }
     return tabItems.filter((item) =>
-      matchesSecondaryFilter(item.type, resolvedCountries[item.id], secondaryFilter)
+      matchesSecondaryFilter(
+        item.type,
+        resolvedCountries[item.id],
+        secondaryFilter,
+        activeCategoryCustomFilters
+      )
     );
-  }, [tabItems, activeTab, secondaryFilter, resolvedCountries]);
+  }, [tabItems, activeTab, secondaryFilter, resolvedCountries, activeCategoryCustomFilters]);
 
   const pendingItems = useMemo(() => filteredItems.filter((item) => !item.watched), [filteredItems]);
   const finishedItems = useMemo(() => filteredItems.filter((item) => item.watched), [filteredItems]);
@@ -601,6 +714,59 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
               </button>
             );
           })}
+
+          {activeCategoryCustomFilters.map((custom) => {
+            const filterId = custom.id as SecondaryFilter;
+            const isSelected = secondaryFilter === filterId;
+            return (
+              <div
+                key={custom.id}
+                className={`inline-flex items-center rounded-full text-[11px] font-medium transition-all duration-200 whitespace-nowrap shrink-0 ${
+                  isSelected
+                    ? 'bg-indigo-500 text-white'
+                    : 'bg-neutral-200/60 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200'
+                }`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSecondaryFilter(filterId)}
+                  className={`py-1 cursor-pointer ${isOwner ? 'pl-3 pr-1.5' : 'px-3'}`}
+                >
+                  {custom.label}
+                </button>
+                {isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveCustomFilter(custom.id, custom.label)}
+                    className={`pr-2 pl-0.5 py-1 rounded-r-full transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'text-white/80 hover:text-white'
+                        : 'text-neutral-400 hover:text-red-500'
+                    }`}
+                    title={`Remove ${custom.label}`}
+                    aria-label={`Remove ${custom.label} filter`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          {isOwner && (activeTab === 'movie' || activeTab === 'series') && (
+            <button
+              type="button"
+              onClick={() => setIsAddFilterOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-dashed border-neutral-300 dark:border-neutral-700 text-neutral-500 dark:text-neutral-400 hover:border-indigo-500/60 hover:text-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Add country category"
+              aria-label="Add country category"
+            >
+              <Plus className="w-3 h-3" />
+              Add
+            </button>
+          )}
         </div>
       )}
 
@@ -691,8 +857,8 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
               <p className="text-[10px] font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-widest opacity-50 italic">
                 {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all'
                   ? activeTab === 'books'
-                    ? `No ${getSecondaryFilterLabel(activeTab, secondaryFilter).toLowerCase()} yet`
-                    : `No ${getSecondaryFilterLabel(activeTab, secondaryFilter)} ${activeTab === 'movie' ? 'movies' : 'series'} yet`
+                    ? `No ${getSecondaryFilterLabel(activeTab, secondaryFilter, activeCategoryCustomFilters).toLowerCase()} yet`
+                    : `No ${getSecondaryFilterLabel(activeTab, secondaryFilter, activeCategoryCustomFilters)} ${activeTab === 'movie' ? 'movies' : 'series'} yet`
                   : 'No entries yet'}
               </p>
             )}
@@ -706,6 +872,16 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string;
           isOwner={isOwner}
           onClose={handleCloseSeasons}
           onSave={handleSaveSeasons}
+        />
+      )}
+
+      {isOwner && isAddFilterOpen && (activeTab === 'movie' || activeTab === 'series') && (
+        <CountryFilterModal
+          isOpen={isAddFilterOpen}
+          category={activeTab}
+          existingCustomFilters={activeCategoryCustomFilters}
+          onClose={() => setIsAddFilterOpen(false)}
+          onAddFilter={handleAddCustomFilter}
         />
       )}
 

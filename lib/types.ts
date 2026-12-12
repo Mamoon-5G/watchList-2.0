@@ -42,8 +42,20 @@ export interface WatchlistItem {
   anilistId?: string | null;
 }
 
+export interface CustomCountryFilter {
+  id: string;
+  label: string;
+  countryCode: string;
+}
+
+export interface CustomFiltersMap {
+  movie?: CustomCountryFilter[];
+  series?: CustomCountryFilter[];
+}
+
 export interface UserDoc {
   username: string;
+  customFilters?: CustomFiltersMap;
 }
 
 export interface SearchResult {
