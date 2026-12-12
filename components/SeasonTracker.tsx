@@ -29,6 +29,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 
 export interface SaveSeasonsPayload {
@@ -147,10 +148,8 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     };
   }, [item, editingId, confirmDeleteId, onClose]);
 
-  if (!item) return null;
-
   const persist = async (payload: SaveSeasonsPayload) => {
-    if (!isOwner || isSaving) return;
+    if (!item || !isOwner || isSaving) return;
     setIsSaving(true);
     try {
       await onSave(item.id, payload);
@@ -163,6 +162,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     fetchedSeasons: Season[],
     providerUpdates: { tmdbId?: number | null; anilistId?: string | null }
   ) => {
+    if (!item) return;
     const { merged, addedCount, missingFromProviderCount } = mergeRefreshedSeasons(seasons, fetchedSeasons);
 
     await onSave(item.id, {
@@ -201,6 +201,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     targetTmdbId?: number | null,
     targetAnilistId?: string | null
   ) => {
+    if (!item) return;
     if (item.type === 'series') {
       if (targetTmdbId) {
         const fetched = await fetchTMDBSeasons(targetTmdbId);
@@ -268,6 +269,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
   };
 
   const runProviderFetch = async (action: () => Promise<void>, fallbackErrorMessage: string, saveOnError = false) => {
+    if (!item) return;
     setIsFetchingMetadata(true);
     setMetadataError(null);
     setMetadataNotice(null);
@@ -286,7 +288,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
   };
 
   const handleToggleTracking = async () => {
-    if (!isOwner || isSaving || isFetchingMetadata) return;
+    if (!item || !isOwner || isSaving || isFetchingMetadata) return;
 
     if (trackingActive) {
       setMatchCandidates([]);
@@ -309,7 +311,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
   };
 
   const handleRefreshSeasons = async () => {
-    if (!isOwner || isSaving || isFetchingMetadata) return;
+    if (!item || !isOwner || isSaving || isFetchingMetadata) return;
     await runProviderFetch(
       () => fetchAndSyncByProvider(item.tmdbId, item.anilistId),
       'Failed to refresh seasons. Your existing season progress has been preserved.'
@@ -415,17 +417,29 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
   };
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="season-tracker-title"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-xl bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
-      >
+    <AnimatePresence>
+      {item && (
+        <motion.div
+          key="season-tracker-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          onClick={onClose}
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="season-tracker-title"
+        >
+          <motion.div
+            key="season-tracker-panel"
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 24, scale: 0.98 }}
+            transition={{ duration: 0.18, ease: 'easeOut' }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-xl bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
+          >
         <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="w-9 h-1 rounded-full bg-neutral-300 dark:bg-neutral-700" />
         </div>
@@ -654,10 +668,12 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
                 </form>
               )}
             </>
-          )}
-        </div>
-      </div>
-    </div>
+              )}
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 

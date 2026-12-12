@@ -15,6 +15,7 @@ export function AuthPanel() {
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
   const [loading, setLoading] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
   const [firebaseError, setFirebaseError] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const router = useRouter();
@@ -23,6 +24,7 @@ export function AuthPanel() {
     const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
     if (!apiKey || apiKey === 'mock-api-key') {
       setFirebaseError(true);
+      setAuthLoading(false);
       return;
     }
 
@@ -33,6 +35,7 @@ export function AuthPanel() {
         } catch {
           // Ignore storage restrictions
         }
+        setAuthLoading(false);
         return;
       }
 
@@ -55,9 +58,12 @@ export function AuthPanel() {
             // Ignore storage restrictions
           }
           router.replace(`/${uname}`);
+        } else {
+          setAuthLoading(false);
         }
       } catch (err) {
         console.error('Error fetching user profile:', err);
+        setAuthLoading(false);
       }
     });
     return () => unsubscribe();
@@ -128,6 +134,14 @@ export function AuthPanel() {
       setLoading(false);
     }
   };
+
+  if (authLoading) {
+    return (
+      <div className="flex justify-center p-8">
+        <Loader2 className="w-8 h-8 animate-spin text-neutral-400" />
+      </div>
+    );
+  }
 
   if (firebaseError) {
     return (

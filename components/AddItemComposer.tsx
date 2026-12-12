@@ -4,6 +4,7 @@ import * as React from 'react';
 import { useState, useRef, useEffect } from 'react';
 import { Send, X, Search, Loader2 } from 'lucide-react';
 import { Category, SearchResult } from '@/lib/types';
+import { motion, AnimatePresence } from 'motion/react';
 import { searchTMDBOptions, getTMDBDetails } from '@/lib/tmdb';
 import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
 import { searchBookOptions } from '@/lib/books';
@@ -262,24 +263,40 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
             className="w-full relative z-10 bg-neutral-100/50 dark:bg-neutral-800/40 border-2 border-neutral-200/40 dark:border-neutral-800/40 focus:border-indigo-500 py-3.5 pl-4 pr-12 rounded-xl text-sm outline-none transition-all placeholder:text-neutral-400/50 dark:placeholder:text-neutral-500/50 font-medium"
           />
 
-          {isSubmitActive ? (
-            <button
-              type="submit"
-              disabled={!name.trim() || isAdding}
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-2 z-20 text-neutral-400 hover:text-indigo-500 disabled:opacity-30 transition-all cursor-pointer"
-              aria-label="Add item"
-            >
-              {isAdding ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
-            </button>
-          ) : (
-            <div className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-neutral-300 dark:text-neutral-600 pointer-events-none">
-              <Send className="w-5 h-5" />
-            </div>
-          )}
+          <AnimatePresence>
+            {isSubmitActive ? (
+              <motion.button
+                key="active"
+                initial={{ opacity: 0, scale: 0.8 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.8 }}
+                type="submit"
+                disabled={!name.trim() || isAdding}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 z-20 text-neutral-400 hover:text-indigo-500 disabled:opacity-30 transition-colors cursor-pointer"
+                aria-label="Add item"
+              >
+                {isAdding ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
+              </motion.button>
+            ) : (
+              <motion.div
+                key="inactive"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-neutral-300 dark:text-neutral-600 pointer-events-none"
+              >
+                <Send className="w-5 h-5" />
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
 
-        {isDropdownOpen && (
-          <div className="overflow-hidden absolute top-full left-0 right-0 mt-2 z-50 bg-white dark:bg-neutral-900 border border-neutral-200/40 dark:border-neutral-800/40 rounded-xl shadow-xl flex flex-col max-h-[60vh]">
+        <AnimatePresence>
+          {isDropdownOpen && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.15 }}
+              className="overflow-hidden absolute top-full left-0 right-0 mt-2 z-50 bg-white dark:bg-neutral-900 border border-neutral-200/40 dark:border-neutral-800/40 rounded-xl shadow-xl flex flex-col max-h-[60vh]"
+            >
             <div className="p-4 flex flex-col gap-4 border-b border-neutral-100 dark:border-neutral-800/60 shrink-0">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 {activeTab === 'all' && (
@@ -363,8 +380,9 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
                 )}
               </div>
             )}
-          </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
       </form>
     </div>
   );

@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { WatchlistItem as WatchlistItemType } from '@/lib/types';
 import { getSeasonProgress, supportsSeasonTracking } from '@/lib/seasonUtils';
 import { Check, Trash2, Film, Tv, Book, Popcorn, BookOpen, Calendar, Layers } from 'lucide-react';
+import { motion } from 'motion/react';
 
 interface WatchlistItemProps {
   item: WatchlistItemType;
@@ -71,7 +72,12 @@ export const WatchlistItem = React.memo(function WatchlistItem({
     : 'border-amber-500/20 dark:border-amber-500/30 hover:border-amber-500/40 dark:hover:border-amber-500/50 hover:shadow-amber-500/5';
 
   return (
-    <div
+    <motion.div
+      layout="position"
+      initial={{ opacity: 0, scale: 0.92 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.92 }}
+      transition={{ type: 'spring', bounce: 0.15, duration: 0.35 }}
       className={`group relative flex flex-col rounded-2xl border transition-all duration-300 ease-out overflow-hidden h-full shadow-sm hover:shadow-md hover:-translate-y-1.5 bg-white dark:bg-[#121316] text-neutral-900 dark:text-white ${statusBorderClass}`}
     >
       {/* Poster Image */}
@@ -234,6 +240,6 @@ export const WatchlistItem = React.memo(function WatchlistItem({
           </div>
         )}
       </div>
-    </div>
+    </motion.div>
   );
 });
