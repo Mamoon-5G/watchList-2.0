@@ -22,7 +22,7 @@ export const RATING_SYNC_LOCK_TIMEOUT_MS = parsePositiveInt(
 
 export const RATING_SYNC_BATCH_SIZE = parsePositiveInt(
   process.env.RATING_SYNC_BATCH_SIZE,
-  10
+  15
 );
 
 export const RATING_SYNC_DOC_PATH = 'system/ratingSync';

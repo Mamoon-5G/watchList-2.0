@@ -5,11 +5,41 @@ import axios from 'axios';
 const TMDB_API_KEY = process.env.NEXT_PUBLIC_TMDB_API_KEY;
 const BASE_URL = 'https://api.themoviedb.org/3';
 
-export function cleanQuery(query: string) {
-  return query
-    .replace(/(?:till |until )?season\s*\d+/gi, '')
-    .replace(/part\s*\d+/gi, '')
-    .trim() || query; // fallback to original if completely empty after replace
+function getTMDBHeaders() {
+  return {
+    accept: 'application/json',
+    Authorization: `Bearer ${TMDB_API_KEY}`,
+  };
+}
+
+/** Strips season/part qualifiers (e.g. "Season 2", "Part 1") to improve provider search matching. */
+export function cleanQuery(query: string): string {
+  return (
+    query
+      .replace(/(?:till |until )?season\s*\d+/gi, '')
+      .replace(/part\s*\d+/gi, '')
+      .trim() || query
+  );
+}
+
+function extractPosterPath(imageUrl?: string | null): string | null {
+  return imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
+}
+
+function extractEntryYear(entry: any): string {
+  return String(entry?.release_date || entry?.first_air_date || '').split('-')[0];
+}
+
+function mapToSearchResult(entry: any, type: Category): SearchResult {
+  return {
+    id: String(entry.id),
+    title: entry.title || entry.name,
+    releaseYear: extractEntryYear(entry),
+    imageUrl: entry.poster_path ? `https://image.tmdb.org/t/p/w200${entry.poster_path}` : null,
+    source: 'TMDB',
+    type,
+    rating: entry.vote_average ? Math.round(entry.vote_average * 10) / 10 : null,
+  };
 }
 
 function extractOriginCountries(data: any): string[] {
@@ -17,7 +47,7 @@ function extractOriginCountries(data: any): string[] {
     Array.isArray(data?.origin_country) && data.origin_country.length > 0
       ? data.origin_country
       : Array.isArray(data?.production_countries)
-        ? data.production_countries.map((c: any) => c?.iso_3166_1).filter(Boolean)
+        ? data.production_countries.map((country: any) => country?.iso_3166_1).filter(Boolean)
         : [];
 
   return Array.from(new Set(raw.map((code) => String(code).trim().toUpperCase()).filter(Boolean)));
@@ -29,51 +59,33 @@ export async function searchTMDBOptions(query: string, type: Category): Promise<
   try {
     const searchType = type === 'movie' ? 'movie' : 'tv';
     const cleanedQuery = cleanQuery(query);
-    
     const response = await axios.get(
       `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(cleanedQuery)}&include_adult=false&language=en-US&page=1`,
-      {
-        headers: {
-          accept: 'application/json',
-          Authorization: `Bearer ${TMDB_API_KEY}`
-        }
-      }
+      { headers: getTMDBHeaders() }
     );
-    
-    const data = response.data;
-    if (data.results && data.results.length > 0) {
-      return data.results.slice(0, 5).map((item: any) => ({
-        id: item.id.toString(),
-        title: item.title || item.name,
-        releaseYear: (item.release_date || item.first_air_date || '').split('-')[0],
-        imageUrl: item.poster_path ? `https://image.tmdb.org/t/p/w200${item.poster_path}` : null,
-        source: 'TMDB',
-        type: type,
-        rating: item.vote_average ? Math.round(item.vote_average * 10) / 10 : null,
-      }));
-    }
-    return [];
+
+    const results: any[] = response.data?.results || [];
+    return results.slice(0, 5).map((entry) => mapToSearchResult(entry, type));
   } catch (error) {
     console.error('TMDB search error:', error);
     return [];
   }
 }
 
+/** Extracts primary writer credit from TMDB crew (prioritizing specific screenplay/story roles over generic Writing roles). */
 export function extractWriterFromTMDBData(data: any): string | undefined {
   const crew: any[] = Array.isArray(data?.credits?.crew) ? data.credits.crew : [];
   const preferredJobs = ['Writer', 'Screenplay', 'Teleplay', 'Story', 'Novel', 'Series Composition'];
 
   for (const job of preferredJobs) {
-    const match = crew.find((c) => c?.job === job && c?.name);
+    const match = crew.find((member) => member?.job === job && member?.name);
     if (match) return match.name;
   }
 
-  const writingDeptMatch = crew.find(
-    (c) => c?.department === 'Writing' && c?.job !== 'Lyricist' && c?.name
+  const writingMember = crew.find(
+    (member) => member?.department === 'Writing' && member?.job !== 'Lyricist' && member?.name
   );
-  if (writingDeptMatch) return writingDeptMatch.name;
-
-  return undefined;
+  return writingMember?.name;
 }
 
 export async function getTMDBDetails(
@@ -94,57 +106,34 @@ export async function getTMDBDetails(
 
   try {
     const searchType = type === 'movie' ? 'movie' : 'tv';
-    
     const response = await axios.get(
       `${BASE_URL}/${searchType}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,external_ids`,
-      {
-        headers: {
-          accept: 'application/json',
-          Authorization: `Bearer ${TMDB_API_KEY}`
-        },
-        timeout: 8000,
-      }
+      { headers: getTMDBHeaders(), timeout: 8000 }
     );
-    
+
     const data = response.data;
-    
-    const imageUrl = data.poster_path ? `https://image.tmdb.org/t/p/w500${data.poster_path}` : null;
-    const releaseYear = (data.release_date || data.first_air_date || '').split('-')[0];
     const tmdbRating = data.vote_average ? Math.round(data.vote_average * 10) / 10 : null;
     const imdbId =
       (typeof data.external_ids?.imdb_id === 'string' && data.external_ids.imdb_id.trim()) ||
       (typeof data.imdb_id === 'string' && data.imdb_id.trim()) ||
       null;
-    const originCountries = extractOriginCountries(data);
-    const writer = extractWriterFromTMDBData(data);
-    
-    let director = undefined;
-    let leadActor = undefined;
-    
-    if (data.credits) {
-      if (data.credits.crew) {
-        const dir = data.credits.crew.find((c: any) => c.job === 'Director' || (searchType === 'tv' && c.job === 'Executive Producer'));
-        if (dir) director = dir.name;
-        // For TV shows, sometimes creator is preferred, but let's just grab the first director or exec producer.
-        if (!director && data.created_by && data.created_by.length > 0) {
-          director = data.created_by[0].name;
-        }
-      }
-      if (data.credits.cast && data.credits.cast.length > 0) {
-        leadActor = data.credits.cast[0].name;
-      }
-    }
-    
+
+    const crew: any[] = data.credits?.crew || [];
+    const cast: any[] = data.credits?.cast || [];
+    const directorCredit = crew.find(
+      (member) => member.job === 'Director' || (searchType === 'tv' && member.job === 'Executive Producer')
+    );
+
     return {
-      imageUrl,
-      director,
-      writer,
-      leadActor,
-      releaseYear,
+      imageUrl: data.poster_path ? `https://image.tmdb.org/t/p/w500${data.poster_path}` : null,
+      director: directorCredit?.name || data.created_by?.[0]?.name || undefined,
+      writer: extractWriterFromTMDBData(data),
+      leadActor: cast[0]?.name || undefined,
+      releaseYear: (data.release_date || data.first_air_date || '').split('-')[0],
       rating: tmdbRating,
       tmdbRating,
       imdbId,
-      originCountries,
+      originCountries: extractOriginCountries(data),
     };
   } catch (error) {
     console.error('TMDB details error:', error);
@@ -171,21 +160,19 @@ async function searchTMDBMatchCandidates(
     .replace(/\b(?:rest|all|remaining|full)\s+seasons?\b/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  const queries =
-    fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
-  const headers = { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` };
+  const queries = fallbackQuery && fallbackQuery !== primaryQuery ? [primaryQuery, fallbackQuery] : [primaryQuery];
 
   let rawResults: any[] = [];
   let activeQuery = primaryQuery;
 
-  for (const q of queries) {
+  for (const query of queries) {
     const response = await axios.get(
-      `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`,
-      { headers, timeout: timeoutMs }
+      `${BASE_URL}/search/${searchType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(query)}&include_adult=false&language=en-US&page=1`,
+      { headers: getTMDBHeaders(), timeout: timeoutMs }
     );
     if (Array.isArray(response.data?.results) && response.data.results.length > 0) {
       rawResults = response.data.results;
-      activeQuery = q;
+      activeQuery = query;
       break;
     }
   }
@@ -194,28 +181,24 @@ async function searchTMDBMatchCandidates(
     return { bestMatch: null, rawResults: [] };
   }
 
-  const posterPath = item.imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
+  const posterPath = extractPosterPath(item.imageUrl);
   const targetYear = item.releaseYear?.trim();
   const normalizedQuery = activeQuery.toLowerCase();
-  const getYear = (entry: any) => String(entry?.release_date || entry?.first_air_date || '').split('-')[0];
   const getTitle = (entry: any) => String(entry?.title || entry?.name || '').trim().toLowerCase();
 
   const bestMatch =
-    (posterPath ? rawResults.find((r) => r.poster_path === posterPath) : undefined) ||
+    (posterPath ? rawResults.find((entry) => entry.poster_path === posterPath) : undefined) ||
     (targetYear
-      ? rawResults.find((r) => getYear(r) === targetYear && getTitle(r) === normalizedQuery) ||
-        rawResults.find((r) => getYear(r) === targetYear)
+      ? rawResults.find((entry) => extractEntryYear(entry) === targetYear && getTitle(entry) === normalizedQuery) ||
+        rawResults.find((entry) => extractEntryYear(entry) === targetYear)
       : undefined) ||
-    rawResults.find((r) => getTitle(r) === normalizedQuery) ||
+    rawResults.find((entry) => getTitle(entry) === normalizedQuery) ||
     rawResults[0];
 
   return { bestMatch: bestMatch ?? null, rawResults };
 }
 
-/**
- * Matches an existing movie or series on TMDB by poster path, release year, and title,
- * returning its TMDB ID without overwriting existing fields.
- */
+/** Matches an existing movie or series on TMDB by poster path, release year, and title. */
 export async function findTMDBMatchId(item: {
   name: string;
   type: Category;
@@ -227,10 +210,7 @@ export async function findTMDBMatchId(item: {
   return bestMatch?.id ? Number(bestMatch.id) : null;
 }
 
-/**
- * Resolves origin country ISO codes for a movie or series using TMDB,
- * matching by poster path, release year, and title.
- */
+/** Resolves origin country ISO codes for a movie or series using TMDB. */
 export async function resolveTMDBOriginCountries(item: {
   name: string;
   type: Category;
@@ -251,13 +231,10 @@ export async function resolveTMDBOriginCountries(item: {
       return extractOriginCountries(bestMatch);
     }
 
-    const detailsRes = await axios.get(
-      `${BASE_URL}/${searchType}/${bestMatch.id}?api_key=${TMDB_API_KEY}`,
-      {
-        headers: { accept: 'application/json', Authorization: `Bearer ${TMDB_API_KEY}` },
-        timeout: 5000,
-      }
-    );
+    const detailsRes = await axios.get(`${BASE_URL}/${searchType}/${bestMatch.id}?api_key=${TMDB_API_KEY}`, {
+      headers: getTMDBHeaders(),
+      timeout: 5000,
+    });
     return extractOriginCountries(detailsRes.data);
   } catch (error) {
     console.error('TMDB origin country resolution error:', error);
@@ -265,10 +242,7 @@ export async function resolveTMDBOriginCountries(item: {
   }
 }
 
-/**
- * Fetches TV season metadata from TMDB for a known series ID.
- * Excludes specials (season 0) and unannounced empty placeholders.
- */
+/** Fetches numbered TV season metadata from TMDB for a series ID (excluding specials). */
 export async function fetchTMDBSeasons(tmdbId: number): Promise<Season[]> {
   if (!TMDB_API_KEY) {
     throw new Error('TMDB API key is not configured.');
@@ -278,34 +252,30 @@ export async function fetchTMDBSeasons(tmdbId: number): Promise<Season[]> {
   }
 
   const response = await axios.get(`${BASE_URL}/tv/${tmdbId}?api_key=${TMDB_API_KEY}`, {
-    headers: {
-      accept: 'application/json',
-      Authorization: `Bearer ${TMDB_API_KEY}`,
-    },
+    headers: getTMDBHeaders(),
     timeout: 8000,
   });
 
   const rawSeasons: any[] = Array.isArray(response.data?.seasons) ? response.data.seasons : [];
   return rawSeasons
-    .filter((s) => s && typeof s.season_number === 'number' && s.season_number > 0)
-    .filter((s) => (s.episode_count ?? 0) > 0 || Boolean(s.air_date))
-    .map((s) => ({
+    .filter((season) => season && typeof season.season_number === 'number' && season.season_number > 0)
+    .filter((season) => (season.episode_count ?? 0) > 0 || Boolean(season.air_date))
+    .map((season) => ({
       id: createSeasonId(),
-      seasonNumber: s.season_number,
-      name: (typeof s.name === 'string' && s.name.trim()) || `Season ${s.season_number}`,
+      seasonNumber: season.season_number,
+      name: (typeof season.name === 'string' && season.name.trim()) || `Season ${season.season_number}`,
       status: 'not_started' as const,
-      airDate: s.air_date || null,
-      episodeCount: typeof s.episode_count === 'number' ? s.episode_count : null,
-      posterPath: s.poster_path ? `https://image.tmdb.org/t/p/w200${s.poster_path}` : null,
-      providerId: s.id ?? s.season_number,
+      airDate: season.air_date || null,
+      episodeCount: typeof season.episode_count === 'number' ? season.episode_count : null,
+      posterPath: season.poster_path ? `https://image.tmdb.org/t/p/w200${season.poster_path}` : null,
+      providerId: season.id ?? season.season_number,
       provider: 'tmdb' as const,
     }));
 }
 
 /**
  * Searches TMDB TV shows to associate a missing provider ID.
- * Returns an automatic matchedId only on high-confidence poster or unique title+year match;
- * otherwise returns candidate options for user confirmation.
+ * Auto-resolves only on exact poster match or unique title+year match; otherwise returns candidates.
  */
 export async function findTMDBSeriesMatch(item: {
   name: string;
@@ -314,24 +284,15 @@ export async function findTMDBSeriesMatch(item: {
   imageUrl?: string | null;
 }): Promise<{ matchedId: number | null; candidates: SearchResult[] }> {
   const { rawResults } = await searchTMDBMatchCandidates(item, 'tv', 8000);
-
-  const candidates: SearchResult[] = rawResults.slice(0, 5).map((r: any) => ({
-    id: String(r.id),
-    title: r.name || r.title,
-    releaseYear: (r.first_air_date || '').split('-')[0],
-    imageUrl: r.poster_path ? `https://image.tmdb.org/t/p/w200${r.poster_path}` : null,
-    source: 'TMDB',
-    type: item.type,
-    rating: r.vote_average ? Math.round(r.vote_average * 10) / 10 : null,
-  }));
+  const candidates = rawResults.slice(0, 5).map((entry) => mapToSearchResult(entry, item.type));
 
   if (rawResults.length === 0) {
     return { matchedId: null, candidates: [] };
   }
 
-  const posterPath = item.imageUrl?.match(/image\.tmdb\.org\/t\/p\/[^/]+(\/[^?#]+)/i)?.[1] ?? null;
+  const posterPath = extractPosterPath(item.imageUrl);
   if (posterPath) {
-    const posterMatch = rawResults.find((r) => r.poster_path === posterPath);
+    const posterMatch = rawResults.find((entry) => entry.poster_path === posterPath);
     if (posterMatch) {
       return { matchedId: Number(posterMatch.id), candidates };
     }
@@ -340,10 +301,9 @@ export async function findTMDBSeriesMatch(item: {
   const targetYear = item.releaseYear?.trim();
   const normalizedQuery = cleanQuery(item.name).toLowerCase();
   if (targetYear) {
-    const exactMatches = rawResults.filter((r) => {
-      const yr = String(r.first_air_date || '').split('-')[0];
-      const title = String(r.name || r.title || '').trim().toLowerCase();
-      return yr === targetYear && title === normalizedQuery;
+    const exactMatches = rawResults.filter((entry) => {
+      const title = String(entry.name || entry.title || '').trim().toLowerCase();
+      return extractEntryYear(entry) === targetYear && title === normalizedQuery;
     });
     if (exactMatches.length === 1) {
       return { matchedId: Number(exactMatches[0].id), candidates };

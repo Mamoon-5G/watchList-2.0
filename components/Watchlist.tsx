@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import { db, auth } from '@/lib/firebase';
 import { collection, query, orderBy, onSnapshot, addDoc, updateDoc, doc, deleteDoc } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
@@ -15,18 +16,41 @@ import {
 } from '@/lib/filters';
 import { serializeSeasonsForFirestore } from '@/lib/seasonUtils';
 import { WatchlistItem } from './WatchlistItem';
-import { SeasonTracker, SaveSeasonsPayload } from './SeasonTracker';
-import { AddItemComposer } from './AddItemComposer';
+import type { SaveSeasonsPayload } from './SeasonTracker';
 import { ThemeToggle } from './ThemeToggle';
 import { findTMDBMatchId, resolveTMDBOriginCountries } from '@/lib/tmdb';
 import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
 import { resolveBookFormatTags } from '@/lib/books';
 import { toast } from 'sonner';
 import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import { useRouter } from 'next/navigation';
 
+const AddItemComposer = dynamic(
+  () => import('./AddItemComposer').then((mod) => mod.AddItemComposer),
+  { ssr: false }
+);
+
+const SeasonTracker = dynamic(
+  () => import('./SeasonTracker').then((mod) => mod.SeasonTracker),
+  { ssr: false }
+);
+
 const ORIGIN_COUNTRY_CACHE_KEY = 'watchly_origin_countries_v1';
+
+const PRIMARY_TABS: ReadonlyArray<{ id: Category | 'all'; label: string }> = [
+  { id: 'all', label: 'all' },
+  { id: 'movie', label: 'movie' },
+  { id: 'series', label: 'series' },
+  { id: 'anime', label: 'anime' },
+  { id: 'books', label: 'books' },
+];
+
+const CATEGORIES: ReadonlyArray<Category> = ['movie', 'series', 'anime', 'books'];
+
+/** Maps legacy `'comics'` type entries into `'books'` so tabs and deduplication stay consistent. */
+function normalizeCategoryKey(type: Category | string): Category {
+  return type === 'comics' ? 'books' : (type as Category);
+}
 
 function getOriginCacheKey(item: Pick<WatchlistItemType, 'type' | 'name' | 'releaseYear'>): string {
   return `${item.type}:${item.name.trim().toLowerCase()}:${item.releaseYear ?? ''}`;
@@ -47,27 +71,29 @@ function writeOriginCache(cache: Record<string, string[]>) {
   try {
     window.localStorage.setItem(ORIGIN_COUNTRY_CACHE_KEY, JSON.stringify(cache));
   } catch {
-    // Ignore storage quota / privacy mode errors
+    // Ignore storage quota or private-browsing errors
   }
 }
 
-export function Watchlist({ profileUid, profileUsername }: { profileUid: string, profileUsername: string }) {
+export function Watchlist({ profileUid, profileUsername }: { profileUid: string; profileUsername: string }) {
   const [items, setItems] = useState<WatchlistItemType[]>([]);
   const [loading, setLoading] = useState(true);
   const [isOwner, setIsOwner] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [firebaseError, setFirebaseError] = useState(false);
-  
+
   const [activeTab, setActiveTab] = useState<Category | 'all'>('all');
   const [secondaryFilter, setSecondaryFilter] = useState<SecondaryFilter>('all');
   const [resolvedCountries, setResolvedCountries] = useState<Record<string, string[]>>({});
   const [isResolvingCountries, setIsResolvingCountries] = useState(false);
   const [seasonTrackerItemId, setSeasonTrackerItemId] = useState<string | null>(null);
+  const [hasOpenedSeasonTracker, setHasOpenedSeasonTracker] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(new Set());
+
   const deleteTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const resolvedCountriesRef = useRef<Record<string, string[]>>({});
   const resolveRunIdRef = useRef(0);
-  const migratedWriterAttemptedRef = useRef<Set<string>>(new Set());
+  const attemptedWriterBackfillRef = useRef<Set<string>>(new Set());
 
   const router = useRouter();
 
@@ -76,19 +102,18 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     setResolvedCountries(resolvedCountriesRef.current);
   }, []);
 
-  // Cleanup timeouts on unmount
   useEffect(() => {
     return () => {
       deleteTimeoutsRef.current.forEach((timeout, id) => {
         clearTimeout(timeout);
-        const itemRef = doc(db, 'users', profileUid, 'watchlist', id);
-        deleteDoc(itemRef).catch(console.error);
+        deleteDoc(doc(db, 'users', profileUid, 'watchlist', id)).catch(console.error);
       });
     };
   }, [profileUid]);
 
   useEffect(() => {
-    if (process.env.NEXT_PUBLIC_FIREBASE_API_KEY === 'mock-api-key' || !process.env.NEXT_PUBLIC_FIREBASE_API_KEY) {
+    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+    if (!apiKey || apiKey === 'mock-api-key') {
       setFirebaseError(true);
       setAuthLoading(false);
       setLoading(false);
@@ -105,18 +130,24 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   useEffect(() => {
     if (firebaseError) return;
 
-    const itemsRef = collection(db, 'users', profileUid, 'watchlist');
-    const q = query(itemsRef, orderBy('createdAt', 'desc'));
-    
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const newItems = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as WatchlistItemType));
-      setItems(newItems);
-      setLoading(false);
-    }, (error) => {
-      console.error("Firestore error:", error);
-      toast.error('Failed to load watchlist items.');
-      setLoading(false);
-    });
+    const watchlistQuery = query(
+      collection(db, 'users', profileUid, 'watchlist'),
+      orderBy('createdAt', 'desc')
+    );
+
+    const unsubscribe = onSnapshot(
+      watchlistQuery,
+      (snapshot) => {
+        const docs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as WatchlistItemType));
+        setItems(docs);
+        setLoading(false);
+      },
+      (error) => {
+        console.error('Firestore error:', error);
+        toast.error('Failed to load watchlist items.');
+        setLoading(false);
+      }
+    );
 
     return () => unsubscribe();
   }, [profileUid, firebaseError]);
@@ -140,8 +171,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   }) => {
     if (!isOwner) return;
     try {
-      const itemsRef = collection(db, 'users', profileUid, 'watchlist');
-      await addDoc(itemsRef, {
+      await addDoc(collection(db, 'users', profileUid, 'watchlist'), {
         name: data.name,
         type: data.type,
         watched: data.watched,
@@ -166,22 +196,23 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     }
   };
 
-  const handleToggle = useCallback(async (id: string, current: boolean) => {
-    if (!isOwner) return;
-    try {
-      const itemRef = doc(db, 'users', profileUid, 'watchlist', id);
-      await updateDoc(itemRef, { watched: !current });
-    } catch (err) {
-      console.error(err);
-      toast.error('Failed to update status');
-    }
-  }, [isOwner, profileUid]);
+  const handleToggle = useCallback(
+    async (id: string, current: boolean) => {
+      if (!isOwner) return;
+      try {
+        await updateDoc(doc(db, 'users', profileUid, 'watchlist', id), { watched: !current });
+      } catch (err) {
+        console.error(err);
+        toast.error('Failed to update status');
+      }
+    },
+    [isOwner, profileUid]
+  );
 
   const handleSaveSeasons = useCallback(
     async (itemId: string, payload: SaveSeasonsPayload) => {
       if (!isOwner) return;
       try {
-        const itemRef = doc(db, 'users', profileUid, 'watchlist', itemId);
         const updatePayload: Record<string, any> = {
           seasonTrackingEnabled: payload.seasonTrackingEnabled,
           seasons: serializeSeasonsForFirestore(payload.seasons),
@@ -189,7 +220,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
         if (payload.tmdbId !== undefined) updatePayload.tmdbId = payload.tmdbId;
         if (payload.anilistId !== undefined) updatePayload.anilistId = payload.anilistId;
 
-        await updateDoc(itemRef, updatePayload);
+        await updateDoc(doc(db, 'users', profileUid, 'watchlist', itemId), updatePayload);
       } catch (err) {
         console.error(err);
         toast.error('Failed to update seasons');
@@ -200,6 +231,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
   );
 
   const handleOpenSeasons = useCallback((item: WatchlistItemType) => {
+    setHasOpenedSeasonTracker(true);
     setSeasonTrackerItemId(item.id);
   }, []);
 
@@ -207,63 +239,57 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     setSeasonTrackerItemId(null);
   }, []);
 
-  const handleDelete = useCallback((id: string, name?: string) => {
-    if (!isOwner) return;
-    
-    const targetItem = items.find(i => i.id === id);
-    const itemName = name || targetItem?.name || 'Item';
+  const handleDelete = useCallback(
+    (id: string, name?: string) => {
+      if (!isOwner) return;
 
-    // Hide immediately from UI
-    setPendingDeleteIds(prev => {
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
+      const targetItem = items.find((i) => i.id === id);
+      const itemName = name || targetItem?.name || 'Item';
 
-    // Schedule actual Firestore deletion
-    const timeoutId = setTimeout(async () => {
-      try {
-        const itemRef = doc(db, 'users', profileUid, 'watchlist', id);
-        await deleteDoc(itemRef);
-      } catch (err) {
-        console.error(err);
-        toast.error('Failed to delete item');
-      } finally {
-        setPendingDeleteIds(prev => {
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        });
-        deleteTimeoutsRef.current.delete(id);
-      }
-    }, 3000);
+      setPendingDeleteIds((prev) => new Set(prev).add(id));
 
-    deleteTimeoutsRef.current.set(id, timeoutId);
-
-    // Show Gmail-style Undo toast
-    toast(`${itemName} deleted`, {
-      duration: 3000,
-      action: {
-        label: 'Undo',
-        onClick: () => {
-          const timeout = deleteTimeoutsRef.current.get(id);
-          if (timeout) {
-            clearTimeout(timeout);
-            deleteTimeoutsRef.current.delete(id);
-          }
-          setPendingDeleteIds(prev => {
+      const timeoutId = setTimeout(async () => {
+        try {
+          await deleteDoc(doc(db, 'users', profileUid, 'watchlist', id));
+        } catch (err) {
+          console.error(err);
+          toast.error('Failed to delete item');
+        } finally {
+          setPendingDeleteIds((prev) => {
             const next = new Set(prev);
             next.delete(id);
             return next;
           });
+          deleteTimeoutsRef.current.delete(id);
+        }
+      }, 3000);
+
+      deleteTimeoutsRef.current.set(id, timeoutId);
+
+      toast(`${itemName} deleted`, {
+        duration: 3000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            const pendingTimeout = deleteTimeoutsRef.current.get(id);
+            if (pendingTimeout) {
+              clearTimeout(pendingTimeout);
+              deleteTimeoutsRef.current.delete(id);
+            }
+            setPendingDeleteIds((prev) => {
+              const next = new Set(prev);
+              next.delete(id);
+              return next;
+            });
+          },
         },
-      },
-    });
-  }, [isOwner, items, profileUid]);
+      });
+    },
+    [isOwner, items, profileUid]
+  );
 
   const handleShare = () => {
-    const url = window.location.href;
-    navigator.clipboard.writeText(url);
+    navigator.clipboard.writeText(window.location.href);
     toast.success('Link copied to clipboard!');
   };
 
@@ -275,28 +301,32 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
 
   const uniqueItems = useMemo(() => {
     const seen = new Set<string>();
-    return items.filter(item => {
+    return items.filter((item) => {
       if (pendingDeleteIds.has(item.id)) return false;
-      const typeStr = (item.type as string) === 'comics' ? 'books' : item.type;
-      const key = `${item.name.toLowerCase().trim()}-${typeStr}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
+      const dedupeKey = `${item.name.toLowerCase().trim()}-${normalizeCategoryKey(item.type)}`;
+      if (seen.has(dedupeKey)) return false;
+      seen.add(dedupeKey);
       return true;
     });
   }, [items, pendingDeleteIds]);
 
-  const handleTabChange = useCallback((tab: Category | 'all') => {
-    if (tab !== activeTab) {
-      setActiveTab(tab);
-      setSecondaryFilter('all');
-    }
-  }, [activeTab]);
+  const handleTabChange = useCallback(
+    (tab: Category | 'all') => {
+      if (tab !== activeTab) {
+        setActiveTab(tab);
+        setSecondaryFilter('all');
+      }
+    },
+    [activeTab]
+  );
 
   const tabItems = useMemo(() => {
-    return uniqueItems.filter(item => activeTab === 'all' || item.type === activeTab || (activeTab === 'books' && (item.type as string) === 'comics'));
+    return uniqueItems.filter(
+      (item) => activeTab === 'all' || normalizeCategoryKey(item.type) === activeTab
+    );
   }, [uniqueItems, activeTab]);
 
-  // Resolve origin countries client-side (with localStorage cache) only when viewing Movies or Series
+  // Resolve country/format tags lazily only when viewing a tab with secondary filters
   useEffect(() => {
     if (firebaseError || loading || !hasSecondaryFilters(activeTab) || tabItems.length === 0) {
       resolveRunIdRef.current++;
@@ -341,7 +371,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
           const results = await Promise.all(
             batch.map(async (item) => ({
               item,
-              countries:
+              tags:
                 item.type === 'movie' || item.type === 'series'
                   ? await resolveTMDBOriginCountries(item)
                   : await resolveBookFormatTags(item),
@@ -351,11 +381,11 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
           if (resolveRunIdRef.current !== runId) break;
 
           const statePatch: Record<string, string[]> = {};
-          for (const { item, countries } of results) {
-            if (countries === null) continue;
-            statePatch[item.id] = countries;
-            if (countries.length > 0) {
-              updatedCache[getOriginCacheKey(item)] = countries;
+          for (const { item, tags } of results) {
+            if (tags === null) continue;
+            statePatch[item.id] = tags;
+            if (tags.length > 0) {
+              updatedCache[getOriginCacheKey(item)] = tags;
             }
           }
 
@@ -374,16 +404,16 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     return () => {
       resolveRunIdRef.current++;
     };
-  }, [tabItems, activeTab, firebaseError, loading]);
+  }, [tabItems, activeTab, firebaseError, loading, mergeResolvedCountries]);
 
-  // One-time idempotent P-Drama writer backfill for signed-in owner on unmigrated PK series
+  // Backfill writer/director for unmigrated P-Drama entries when the signed-in owner views Series
   useEffect(() => {
     if (!isOwner || authLoading || loading || firebaseError) return;
 
     const unmigratedPDramas = uniqueItems.filter((item) => {
       if (item.type !== 'series') return false;
       if (item.writer !== undefined) return false;
-      if (migratedWriterAttemptedRef.current.has(item.id)) return false;
+      if (attemptedWriterBackfillRef.current.has(item.id)) return false;
       return Boolean(resolvedCountries[item.id]?.includes('PK'));
     });
 
@@ -391,7 +421,7 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
 
     (async () => {
       for (const item of unmigratedPDramas) {
-        migratedWriterAttemptedRef.current.add(item.id);
+        attemptedWriterBackfillRef.current.add(item.id);
         try {
           const tmdbId = item.tmdbId ?? (await findTMDBMatchId(item));
           const enriched = await fetchEnrichedMediaMetadata({
@@ -423,8 +453,8 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     );
   }, [tabItems, activeTab, secondaryFilter, resolvedCountries]);
 
-  const pendingItems = filteredItems.filter(item => !item.watched);
-  const finishedItems = filteredItems.filter(item => item.watched);
+  const pendingItems = useMemo(() => filteredItems.filter((item) => !item.watched), [filteredItems]);
+  const finishedItems = useMemo(() => filteredItems.filter((item) => item.watched), [filteredItems]);
 
   const seasonTrackerItem = useMemo(
     () =>
@@ -434,7 +464,8 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
     [items, pendingDeleteIds, seasonTrackerItemId]
   );
 
-  if (loading || authLoading) {
+  // Only wait for Firestore items on initial render; auth resolves in the background without blocking public visitors
+  if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
         <Loader2 className="w-8 h-8 animate-spin text-neutral-400" />
@@ -447,7 +478,9 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
       <div className="min-h-screen flex items-center justify-center p-6">
         <div className="p-8 text-center bg-red-50 dark:bg-red-950/30 rounded-2xl border border-red-200 dark:border-red-900/50 max-w-md w-full">
           <h3 className="text-red-800 dark:text-red-400 font-medium mb-2">Firebase Configuration Missing</h3>
-          <p className="text-sm text-red-600 dark:text-red-500">Please add your Firebase config to the environment variables to view this watchlist.</p>
+          <p className="text-sm text-red-600 dark:text-red-500">
+            Please add your Firebase config to the environment variables to view this watchlist.
+          </p>
         </div>
       </div>
     );
@@ -461,7 +494,9 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
           <div className="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center text-white">
             <Tv className="w-4 h-4" />
           </div>
-          <span className="text-lg font-black tracking-tighter uppercase text-neutral-900 dark:text-white">Watchly</span>
+          <span className="text-lg font-black tracking-tighter uppercase text-neutral-900 dark:text-white">
+            Watchly
+          </span>
         </div>
 
         <div className="flex items-center gap-1 sm:gap-2">
@@ -474,221 +509,219 @@ export function Watchlist({ profileUid, profileUsername }: { profileUid: string,
             <Share2 className="w-4 h-4" />
           </button>
           <ThemeToggle />
-          {isOwner ? (
-            <button
-              onClick={handleLogout}
-              className="p-2 hover:bg-red-500/10 text-red-500 rounded-lg transition-all"
-              aria-label="Logout"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              onClick={() => router.push('/')}
-              className="px-3 py-1.5 rounded-lg bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-600 transition-colors shadow-sm"
-            >
-              Create Mine
-            </button>
-          )}
+          {!authLoading &&
+            (isOwner ? (
+              <button
+                onClick={handleLogout}
+                className="p-2 hover:bg-red-500/10 text-red-500 rounded-lg transition-all"
+                aria-label="Logout"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                onClick={() => router.push('/')}
+                className="px-3 py-1.5 rounded-lg bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-600 transition-colors shadow-sm"
+              >
+                Create Mine
+              </button>
+            ))}
         </div>
       </nav>
 
       <header className="flex items-center gap-2 animate-slide-down mb-8">
         <h1 className="text-xl sm:text-2xl font-black tracking-tight whitespace-nowrap">
-          <span className="uppercase text-neutral-900 dark:text-white">{profileUsername}'s</span>
+          <span className="uppercase text-neutral-900 dark:text-white">{profileUsername}&apos;s</span>
           <span className="text-indigo-500 ml-1 italic uppercase">Watchlist</span>
         </h1>
         <div className="h-px flex-1 bg-neutral-200/40 dark:bg-neutral-800/40"></div>
         <div className="h-2 w-2 rounded-full bg-pink-400/80"></div>
       </header>
 
-      {/* Composer */}
       {isOwner && (
         <div className="space-y-4 relative z-20 mb-6">
           <AddItemComposer onAdd={handleAdd} activeTab={activeTab} />
         </div>
       )}
 
-      {/* Tabs */}
-      <div className={`grid grid-cols-5 sm:flex sm:justify-center gap-1 sm:gap-2 pb-2 border-b border-neutral-200/40 dark:border-neutral-800/40 px-1 sm:px-0 ${
-        hasSecondaryFilters(activeTab) ? 'mb-3 sm:mb-4' : 'mb-6 sm:mb-8'
-      }`}>
-        {(['all', 'movie', 'series', 'anime', 'books'] as const).map((tab) => {
-          return (
-            <button
-              key={tab}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                handleTabChange(tab as Category | 'all');
-              }}
-              onClick={() => handleTabChange(tab as Category | 'all')}
-              className={`flex items-center justify-center sm:flex-none text-center px-1 sm:px-4 py-1.5 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap capitalize ${
-                activeTab === tab 
-                  ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 shadow-sm' 
-                  : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800'
-              }`}
-            >
-              {tab === 'books' ? 'books' : tab}
-            </button>
-          );
-        })}
+      {/* Primary Tabs */}
+      <div
+        className={`grid grid-cols-5 sm:flex sm:justify-center gap-1 sm:gap-2 pb-2 border-b border-neutral-200/40 dark:border-neutral-800/40 px-1 sm:px-0 ${
+          hasSecondaryFilters(activeTab) ? 'mb-3 sm:mb-4' : 'mb-6 sm:mb-8'
+        }`}
+      >
+        {PRIMARY_TABS.map(({ id, label }) => (
+          <button
+            key={id}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              handleTabChange(id);
+            }}
+            onClick={() => handleTabChange(id)}
+            className={`flex items-center justify-center sm:flex-none text-center px-1 sm:px-4 py-1.5 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap capitalize ${
+              activeTab === id
+                ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 shadow-sm'
+                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
-      {/* Secondary Regional Filters */}
-      <AnimatePresence initial={false}>
-        {hasSecondaryFilters(activeTab) && (
-          <motion.div
-            key={`secondary-filters-${activeTab}`}
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
-            className="flex items-center sm:justify-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-1 mb-5 sm:mb-6 px-1 sm:px-0"
-            role="tablist"
-            aria-label={
-              activeTab === 'movie'
-                ? 'Movie regional filters'
-                : activeTab === 'series'
-                  ? 'Series regional filters'
-                  : 'Book format filters'
-            }
-          >
-            {SECONDARY_FILTER_OPTIONS[activeTab]?.map((option) => {
-              const isSelected = secondaryFilter === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  onClick={() => setSecondaryFilter(option.id)}
-                  className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
-                    isSelected
-                      ? 'bg-indigo-500 text-white'
-                      : 'bg-neutral-200/60 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200'
-                  }`}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Lists */}
-      <main className="space-y-6 flex-1">
-        {activeTab === 'all' ? (
-          <div className="space-y-8 sm:space-y-12">
-            {(['movie', 'series', 'anime', 'books'] as Category[]).map(cat => {
-              const catItems = uniqueItems.filter(i => i.type === cat || (cat === 'books' && (i.type as string) === 'comics'));
-            if (catItems.length === 0) return null;
-            
-            const catPending = catItems.filter(i => !i.watched);
-            const catFinished = catItems.filter(i => i.watched);
-            
+      {/* Secondary Regional / Format Filters */}
+      {hasSecondaryFilters(activeTab) && (
+        <div
+          className="flex items-center sm:justify-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-1 mb-5 sm:mb-6 px-1 sm:px-0 transition-opacity duration-150"
+          role="tablist"
+          aria-label={
+            activeTab === 'movie'
+              ? 'Movie regional filters'
+              : activeTab === 'series'
+                ? 'Series regional filters'
+                : 'Book format filters'
+          }
+        >
+          {SECONDARY_FILTER_OPTIONS[activeTab]?.map((option) => {
+            const isSelected = secondaryFilter === option.id;
             return (
-              <div key={cat} className="space-y-6 sm:space-y-8">
-                <CategoryHeader category={cat} count={catItems.length} />
-
-                {catPending.length > 0 && (
-                  <StatusGridSection
-                    status="pending"
-                    items={catPending}
-                    isOwner={isOwner}
-                    resolvedCountries={resolvedCountries}
-                    onToggle={handleToggle}
-                    onDelete={handleDelete}
-                    onOpenSeasons={handleOpenSeasons}
-                  />
-                )}
-
-                {catFinished.length > 0 && (
-                  <StatusGridSection
-                    status="finished"
-                    items={catFinished}
-                    isOwner={isOwner}
-                    resolvedCountries={resolvedCountries}
-                    onToggle={handleToggle}
-                    onDelete={handleDelete}
-                    onOpenSeasons={handleOpenSeasons}
-                  />
-                )}
-              </div>
+              <button
+                key={option.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => setSecondaryFilter(option.id)}
+                className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
+                  isSelected
+                    ? 'bg-indigo-500 text-white'
+                    : 'bg-neutral-200/60 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-900 dark:hover:text-neutral-200'
+                }`}
+              >
+                {option.label}
+              </button>
             );
           })}
         </div>
-      ) : (
-        <div className="space-y-8 sm:space-y-12">
-          <CategoryHeader category={activeTab} count={filteredItems.length} />
-
-          {pendingItems.length > 0 && (
-            <StatusGridSection
-              status="pending"
-              items={pendingItems}
-              isOwner={isOwner}
-              resolvedCountries={resolvedCountries}
-              onToggle={handleToggle}
-              onDelete={handleDelete}
-              onOpenSeasons={handleOpenSeasons}
-            />
-          )}
-
-          {finishedItems.length > 0 && (
-            <StatusGridSection
-              status="finished"
-              items={finishedItems}
-              isOwner={isOwner}
-              resolvedCountries={resolvedCountries}
-              onToggle={handleToggle}
-              onDelete={handleDelete}
-              onOpenSeasons={handleOpenSeasons}
-            />
-          )}
-        </div>
       )}
 
-      {filteredItems.length === 0 && (
-        <div className="py-12 border border-dashed border-neutral-200/40 dark:border-neutral-800/40 rounded-2xl text-center mt-4">
-          {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all' && isResolvingCountries ? (
-            <div className="flex items-center justify-center gap-2 text-neutral-400 dark:text-neutral-500">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <p className="text-[10px] font-bold uppercase tracking-widest opacity-70">
-                Filtering {activeTab === 'movie' ? 'movies' : activeTab === 'series' ? 'series' : 'books'}...
+      {/* Watchlist Sections */}
+      <main className="space-y-6 flex-1">
+        {activeTab === 'all' ? (
+          <div className="space-y-8 sm:space-y-12">
+            {CATEGORIES.map((category) => {
+              const categoryItems = uniqueItems.filter(
+                (i) => normalizeCategoryKey(i.type) === category
+              );
+              if (categoryItems.length === 0) return null;
+
+              const pending = categoryItems.filter((i) => !i.watched);
+              const finished = categoryItems.filter((i) => i.watched);
+
+              return (
+                <div key={category} className="space-y-6 sm:space-y-8">
+                  <CategoryHeader category={category} count={categoryItems.length} />
+
+                  {pending.length > 0 && (
+                    <StatusGridSection
+                      status="pending"
+                      items={pending}
+                      isOwner={isOwner}
+                      resolvedCountries={resolvedCountries}
+                      onToggle={handleToggle}
+                      onDelete={handleDelete}
+                      onOpenSeasons={handleOpenSeasons}
+                    />
+                  )}
+
+                  {finished.length > 0 && (
+                    <StatusGridSection
+                      status="finished"
+                      items={finished}
+                      isOwner={isOwner}
+                      resolvedCountries={resolvedCountries}
+                      onToggle={handleToggle}
+                      onDelete={handleDelete}
+                      onOpenSeasons={handleOpenSeasons}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="space-y-8 sm:space-y-12">
+            <CategoryHeader category={activeTab} count={filteredItems.length} />
+
+            {pendingItems.length > 0 && (
+              <StatusGridSection
+                status="pending"
+                items={pendingItems}
+                isOwner={isOwner}
+                resolvedCountries={resolvedCountries}
+                onToggle={handleToggle}
+                onDelete={handleDelete}
+                onOpenSeasons={handleOpenSeasons}
+              />
+            )}
+
+            {finishedItems.length > 0 && (
+              <StatusGridSection
+                status="finished"
+                items={finishedItems}
+                isOwner={isOwner}
+                resolvedCountries={resolvedCountries}
+                onToggle={handleToggle}
+                onDelete={handleDelete}
+                onOpenSeasons={handleOpenSeasons}
+              />
+            )}
+          </div>
+        )}
+
+        {filteredItems.length === 0 && (
+          <div className="py-12 border border-dashed border-neutral-200/40 dark:border-neutral-800/40 rounded-2xl text-center mt-4">
+            {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all' && isResolvingCountries ? (
+              <div className="flex items-center justify-center gap-2 text-neutral-400 dark:text-neutral-500">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <p className="text-[10px] font-bold uppercase tracking-widest opacity-70">
+                  Filtering {activeTab === 'movie' ? 'movies' : activeTab === 'series' ? 'series' : 'books'}...
+                </p>
+              </div>
+            ) : (
+              <p className="text-[10px] font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-widest opacity-50 italic">
+                {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all'
+                  ? activeTab === 'books'
+                    ? `No ${getSecondaryFilterLabel(activeTab, secondaryFilter).toLowerCase()} yet`
+                    : `No ${getSecondaryFilterLabel(activeTab, secondaryFilter)} ${activeTab === 'movie' ? 'movies' : 'series'} yet`
+                  : 'No entries yet'}
               </p>
-            </div>
-          ) : (
-            <p className="text-[10px] font-bold text-neutral-400 dark:text-neutral-500 uppercase tracking-widest opacity-50 italic">
-              {hasSecondaryFilters(activeTab) && secondaryFilter !== 'all'
-                ? activeTab === 'books'
-                  ? `No ${getSecondaryFilterLabel(activeTab, secondaryFilter).toLowerCase()} yet`
-                  : `No ${getSecondaryFilterLabel(activeTab, secondaryFilter)} ${activeTab === 'movie' ? 'movies' : 'series'} yet`
-                : 'No entries yet'}
-            </p>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        )}
       </main>
 
-      <SeasonTracker
-        item={seasonTrackerItem}
-        isOwner={isOwner}
-        onClose={handleCloseSeasons}
-        onSave={handleSaveSeasons}
-      />
+      {hasOpenedSeasonTracker && (
+        <SeasonTracker
+          item={seasonTrackerItem}
+          isOwner={isOwner}
+          onClose={handleCloseSeasons}
+          onSave={handleSaveSeasons}
+        />
+      )}
 
       <footer className="mt-auto flex flex-col gap-2 pt-6 text-[9px] font-bold text-neutral-400/50 dark:text-neutral-500/50 uppercase tracking-[0.2em] text-center border-t border-neutral-200/40 dark:border-neutral-800/40">
         <div>Watchly • Share your taste</div>
         <div>
-          Created by{" "}
-          <a 
-            href="https://github.com/Mamoon-5G" 
-            target="_blank" 
+          Created by{' '}
+          <a
+            href="https://github.com/Mamoon-5G"
+            target="_blank"
             rel="noopener noreferrer"
             className="hover:text-indigo-500 transition-colors"
           >
             Mamoon Siddiqui
-          </a>.
+          </a>
+          .
         </div>
         <div>2026 &copy; All Rights Reserved</div>
       </footer>
@@ -772,19 +805,17 @@ function StatusGridSection({
         ></div>
       </div>
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-        <AnimatePresence mode="popLayout">
-          {items.map((item) => (
-            <WatchlistItem
-              key={item.id}
-              item={item}
-              isOwner={isOwner}
-              isPDrama={item.type === 'series' && Boolean(resolvedCountries[item.id]?.includes('PK') || item.writer)}
-              onToggle={onToggle}
-              onDelete={onDelete}
-              onOpenSeasons={onOpenSeasons}
-            />
-          ))}
-        </AnimatePresence>
+        {items.map((item) => (
+          <WatchlistItem
+            key={item.id}
+            item={item}
+            isOwner={isOwner}
+            isPDrama={item.type === 'series' && Boolean(resolvedCountries[item.id]?.includes('PK') || item.writer)}
+            onToggle={onToggle}
+            onDelete={onDelete}
+            onOpenSeasons={onOpenSeasons}
+          />
+        ))}
       </div>
     </section>
   );

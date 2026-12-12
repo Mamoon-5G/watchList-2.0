@@ -5,72 +5,60 @@ import axios from 'axios';
 export async function searchBookOptions(query: string): Promise<SearchResult[]> {
   if (!query) return [];
   const cleanedQuery = cleanQuery(query);
-  let results: SearchResult[] = [];
+  const results: SearchResult[] = [];
 
   try {
-    const response = await axios.get(`https://openlibrary.org/search.json?q=${encodeURIComponent(cleanedQuery)}&limit=3`);
-    const data = response.data;
-    if (data.docs && data.docs.length > 0) {
-      const olResults = data.docs.map((doc: any) => ({
-        id: doc.key, // e.g. /works/OL123456W
-        title: doc.title,
-        releaseYear: doc.first_publish_year ? doc.first_publish_year.toString() : undefined,
-        imageUrl: doc.cover_i ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-S.jpg` : null,
+    const olResponse = await axios.get(
+      `https://openlibrary.org/search.json?q=${encodeURIComponent(cleanedQuery)}&limit=3`
+    );
+    const docs: any[] = olResponse.data?.docs || [];
+    for (const entry of docs) {
+      results.push({
+        id: entry.key,
+        title: entry.title,
+        releaseYear: entry.first_publish_year ? String(entry.first_publish_year) : undefined,
+        imageUrl: entry.cover_i ? `https://covers.openlibrary.org/b/id/${entry.cover_i}-S.jpg` : null,
         source: 'Open Library',
-        type: 'books' as const,
-        author: doc.author_name && doc.author_name.length > 0 ? doc.author_name[0] : undefined,
-        rating: doc.ratings_average ? Math.round((doc.ratings_average * 2) * 10) / 10 : null,
-      }));
-      results = [...results, ...olResults];
+        type: 'books',
+        author: entry.author_name?.[0],
+        rating: entry.ratings_average ? Math.round(entry.ratings_average * 2 * 10) / 10 : null,
+      });
     }
   } catch (err) {
-    console.error("OpenLibrary API error:", err);
+    console.error('OpenLibrary API error:', err);
   }
 
   try {
     const mdResponse = await axios.get(`/api/mangadex?title=${encodeURIComponent(cleanedQuery)}`);
-    const data = mdResponse.data;
-    if (data.data && data.data.length > 0) {
-      const mdResults = data.data.map((manga: any) => {
-        let author = undefined;
-        let imageUrl = null;
-        
-        const coverArt = manga.relationships.find((r: any) => r.type === 'cover_art');
-        if (coverArt && coverArt.attributes && coverArt.attributes.fileName) {
-          imageUrl = `https://uploads.mangadex.org/covers/${manga.id}/${coverArt.attributes.fileName}.256.jpg`;
-        }
-        
-        const authorRel = manga.relationships.find((r: any) => r.type === 'author');
-        if (authorRel && authorRel.attributes && authorRel.attributes.name) {
-          author = authorRel.attributes.name;
-        }
+    const mangaList: any[] = mdResponse.data?.data || [];
+    for (const manga of mangaList) {
+      const coverFile = manga.relationships?.find((rel: any) => rel.type === 'cover_art')?.attributes?.fileName;
+      const author = manga.relationships?.find((rel: any) => rel.type === 'author')?.attributes?.name;
+      const localizedTitles = manga.attributes?.title || {};
+      const title =
+        localizedTitles.en || localizedTitles['ja-ro'] || Object.values(localizedTitles)[0] || 'Unknown';
 
-        const title = manga.attributes.title.en || manga.attributes.title['ja-ro'] || Object.values(manga.attributes.title)[0] || 'Unknown';
-
-        return {
-          id: manga.id,
-          title,
-          releaseYear: manga.attributes.year ? manga.attributes.year.toString() : undefined,
-          imageUrl,
-          source: 'MangaDex',
-          type: 'books' as const,
-          author,
-        };
+      results.push({
+        id: manga.id,
+        title: String(title),
+        releaseYear: manga.attributes?.year ? String(manga.attributes.year) : undefined,
+        imageUrl: coverFile ? `https://uploads.mangadex.org/covers/${manga.id}/${coverFile}.256.jpg` : null,
+        source: 'MangaDex',
+        type: 'books',
+        author,
       });
-      results = [...results, ...mdResults];
     }
   } catch (err) {
-    console.error("MangaDex API error:", err);
+    console.error('MangaDex API error:', err);
   }
 
   try {
-    // Also search TMDB for comics/manga which might be registered as TV/Movie
     const tmdbResults = await searchTMDBOptions(cleanedQuery, 'series');
-    // Map them to say source is TMDB but type is still 'books' or 'comics'
-    const tmdbMapped = tmdbResults.slice(0, 3).map(r => ({ ...r, type: 'books' as const }));
-    results = [...results, ...tmdbMapped];
+    for (const tmdbEntry of tmdbResults.slice(0, 3)) {
+      results.push({ ...tmdbEntry, type: 'books' });
+    }
   } catch (err) {
-    console.error("TMDB fallback error for books:", err);
+    console.error('TMDB fallback error for books:', err);
   }
 
   return results;

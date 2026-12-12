@@ -8,45 +8,73 @@ import { Watchlist } from '@/components/Watchlist';
 import { Loader2 } from 'lucide-react';
 import Link from 'next/link';
 
+const UID_CACHE_PREFIX = 'watchly_uid_';
+
 export default function UserWatchlistPage() {
   const params = useParams();
   const username = params.username as string;
-  
-  const [uid, setUid] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  const [uid, setUid] = useState<string | null>(() => {
+    if (typeof window === 'undefined' || !username) return null;
+    try {
+      return window.sessionStorage.getItem(`${UID_CACHE_PREFIX}${username}`);
+    } catch {
+      return null;
+    }
+  });
+  const [loading, setLoading] = useState(() => !uid);
   const [error, setError] = useState(false);
   const [firebaseError, setFirebaseError] = useState(false);
 
   useEffect(() => {
     if (!username) return;
 
-    if (process.env.NEXT_PUBLIC_FIREBASE_API_KEY === 'mock-api-key' || !process.env.NEXT_PUBLIC_FIREBASE_API_KEY) {
+    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+    if (!apiKey || apiKey === 'mock-api-key') {
       setFirebaseError(true);
       setLoading(false);
       return;
     }
 
-    const findUser = async () => {
+    let cancelled = false;
+    const resolveUserUid = async () => {
       try {
-        const usersRef = collection(db, 'users');
-        const q = query(usersRef, where('username', '==', username));
-        const snapshot = await getDocs(q);
-        
+        const usersQuery = query(collection(db, 'users'), where('username', '==', username));
+        const snapshot = await getDocs(usersQuery);
+        if (cancelled) return;
+
         if (snapshot.empty) {
+          try {
+            window.sessionStorage.removeItem(`${UID_CACHE_PREFIX}${username}`);
+          } catch {
+            // Ignore storage restrictions
+          }
+          setUid(null);
           setError(true);
         } else {
-          // Username is unique
-          setUid(snapshot.docs[0].id);
+          const resolvedUid = snapshot.docs[0].id;
+          try {
+            window.sessionStorage.setItem(`${UID_CACHE_PREFIX}${username}`, resolvedUid);
+          } catch {
+            // Ignore storage restrictions
+          }
+          setUid(resolvedUid);
+          setError(false);
         }
       } catch (err) {
-        console.error(err);
-        setError(true);
+        if (!cancelled && !uid) {
+          console.error(err);
+          setError(true);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
-    findUser();
+    resolveUserUid();
+    return () => {
+      cancelled = true;
+    };
   }, [username]);
 
   if (loading) {

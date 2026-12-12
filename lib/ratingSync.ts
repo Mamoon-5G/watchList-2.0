@@ -28,13 +28,17 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function hasNonEmptyText(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
-  let lastErr: unknown;
+  let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       return await fn();
     } catch (err: any) {
-      lastErr = err;
+      lastError = err;
       const msg = String(err?.message || '');
       const status = err?.response?.status;
       const isRetryable = status === 429 || status >= 500 || /429|timeout|ECONNRESET/i.test(msg);
@@ -42,12 +46,14 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
       await sleep(750 * (attempt + 1));
     }
   }
-  throw lastErr;
+  throw lastError;
 }
 
 /**
- * Computes the minimal Firestore patch for a single movie or series item
- * by comparing newly fetched TMDB + OMDb ratings against stored fields.
+ * Computes the minimal Firestore patch for a movie or series entry:
+ * 1) Diff-checks TMDB/OMDb ratings and provider IDs.
+ * 2) Backfills missing card metadata (poster, year, actor, writer/director) from the same
+ *    responses without overwriting any existing non-empty fields.
  */
 export async function computeItemRatingPatch(
   item: WatchlistItem
@@ -57,25 +63,22 @@ export async function computeItemRatingPatch(
   changedFields: string[];
 }> {
   const tmdbId = item.tmdbId ?? (await withRetry(() => findTMDBMatchId(item)));
-  let tmdbDetails: Awaited<ReturnType<typeof getTMDBDetails>> | null = null;
-
-  if (tmdbId) {
-    tmdbDetails = await withRetry(() => getTMDBDetails(String(tmdbId), item.type));
-  }
+  const tmdbDetails = tmdbId
+    ? await withRetry(() => getTMDBDetails(String(tmdbId), item.type))
+    : null;
 
   const imdbId = item.imdb_id || tmdbDetails?.imdbId || null;
-  let omdbData: Awaited<ReturnType<typeof fetchOMDbMetadata>> | null = null;
-
-  if (resolveOMDbApiKey() && (imdbId || item.name.trim())) {
-    omdbData = await withRetry(() =>
-      fetchOMDbMetadata({
-        imdbId,
-        title: imdbId ? null : item.name,
-        year: imdbId ? null : item.releaseYear,
-        type: item.type === 'series' ? 'series' : 'movie',
-      })
-    );
-  }
+  const omdbData =
+    resolveOMDbApiKey() && (imdbId || item.name.trim())
+      ? await withRetry(() =>
+          fetchOMDbMetadata({
+            imdbId,
+            title: imdbId ? null : item.name,
+            year: imdbId ? null : item.releaseYear,
+            type: item.type === 'series' ? 'series' : 'movie',
+          })
+        )
+      : null;
 
   if (!tmdbId && !omdbData) {
     return { status: 'unmatched', patch: {}, changedFields: [] };
@@ -108,6 +111,52 @@ export async function computeItemRatingPatch(
   if (nextImdbRating !== null && nextImdbRating !== (item.imdb_rating ?? null)) {
     patch.imdb_rating = nextImdbRating;
     changedFields.push('imdb_rating');
+  }
+
+  // Backfill missing display metadata using the responses already fetched above
+  if (!hasNonEmptyText(item.imageUrl)) {
+    const fallbackPoster = tmdbDetails?.imageUrl || omdbData?.poster || null;
+    if (hasNonEmptyText(fallbackPoster)) {
+      patch.imageUrl = fallbackPoster;
+      changedFields.push('imageUrl');
+    }
+  }
+
+  if (!hasNonEmptyText(item.releaseYear)) {
+    const fallbackYear = tmdbDetails?.releaseYear || omdbData?.year || null;
+    if (hasNonEmptyText(fallbackYear)) {
+      patch.releaseYear = fallbackYear;
+      changedFields.push('releaseYear');
+    }
+  }
+
+  if (!hasNonEmptyText(item.leadActor)) {
+    const fallbackActor = tmdbDetails?.leadActor || omdbData?.leadActor || null;
+    if (hasNonEmptyText(fallbackActor)) {
+      patch.leadActor = fallbackActor;
+      changedFields.push('leadActor');
+    }
+  }
+
+  const isPDrama =
+    item.type === 'series' &&
+    (hasNonEmptyText(item.writer) || Boolean(tmdbDetails?.originCountries?.includes('PK')));
+
+  if (isPDrama && !hasNonEmptyText(item.writer)) {
+    const fallbackWriter = tmdbDetails?.writer || omdbData?.writer || null;
+    if (hasNonEmptyText(fallbackWriter)) {
+      patch.writer = fallbackWriter;
+      changedFields.push('writer');
+    }
+  }
+
+  const hasWriter = hasNonEmptyText(item.writer) || hasNonEmptyText(patch.writer);
+  if ((!isPDrama || !hasWriter) && !hasNonEmptyText(item.director)) {
+    const fallbackDirector = tmdbDetails?.director || omdbData?.director || null;
+    if (hasNonEmptyText(fallbackDirector)) {
+      patch.director = fallbackDirector;
+      changedFields.push('director');
+    }
   }
 
   if (changedFields.length === 0) {
@@ -153,10 +202,12 @@ export async function runWeeklyRatingSync(
     };
   }
 
+  // Allow a 2-hour scheduling buffer so a weekly cron firing slightly early isn't skipped
+  const cooldownMs = Math.max(0, RATING_SYNC_INTERVAL_MS - 2 * 60 * 60 * 1000);
   if (
     !options.force &&
     lastSuccessful !== null &&
-    startedAt - lastSuccessful < RATING_SYNC_INTERVAL_MS
+    startedAt - lastSuccessful < cooldownMs
   ) {
     return {
       skipped: true,
@@ -253,7 +304,7 @@ export async function runWeeklyRatingSync(
       );
 
       if (i + RATING_SYNC_BATCH_SIZE < tasks.length) {
-        await sleep(100);
+        await sleep(50);
       }
     }
 
