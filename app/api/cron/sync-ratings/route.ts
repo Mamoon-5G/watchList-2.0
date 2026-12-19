@@ -47,10 +47,11 @@ async function handleSync(req: NextRequest) {
     const statusCode =
       summary.skipped && summary.skipReason?.includes('already running') ? 409 : 200;
     return NextResponse.json(summary, { status: statusCode });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[cron/sync-ratings] Fatal sync error:', error);
+    const message = error instanceof Error ? error.message : 'Rating synchronization failed.';
     return NextResponse.json(
-      { error: error?.message || 'Rating synchronization failed.' },
+      { error: message || 'Rating synchronization failed.' },
       { status: 500 }
     );
   }

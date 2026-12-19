@@ -1,3 +1,4 @@
+import axios from 'axios';
 import { AdminFirestoreClient } from './firebaseAdmin';
 import { WatchlistItem } from './types';
 import { findTMDBMatchId, getTMDBDetails } from './tmdb';
@@ -37,11 +38,12 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       return await fn();
-    } catch (err: any) {
+    } catch (err: unknown) {
       lastError = err;
-      const msg = String(err?.message || '');
-      const status = err?.response?.status;
-      const isRetryable = status === 429 || status >= 500 || /429|timeout|ECONNRESET/i.test(msg);
+      const msg = err instanceof Error ? err.message : String(err || '');
+      const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+      const isRetryable =
+        status === 429 || (status !== undefined && status >= 500) || /429|timeout|ECONNRESET/i.test(msg);
       if (!isRetryable || attempt === retries) break;
       await sleep(750 * (attempt + 1));
     }
@@ -59,7 +61,7 @@ export async function computeItemRatingPatch(
   item: WatchlistItem
 ): Promise<{
   status: 'updated' | 'unchanged' | 'unmatched';
-  patch: Record<string, any>;
+  patch: Record<string, unknown>;
   changedFields: string[];
 }> {
   const tmdbId = item.tmdbId ?? (await withRetry(() => findTMDBMatchId(item)));
@@ -84,7 +86,7 @@ export async function computeItemRatingPatch(
     return { status: 'unmatched', patch: {}, changedFields: [] };
   }
 
-  const patch: Record<string, any> = {};
+  const patch: Record<string, unknown> = {};
   const changedFields: string[] = [];
 
   if (!item.tmdbId && tmdbId) {
@@ -268,7 +270,7 @@ export async function runWeeklyRatingSync(
           tasks.push({
             uid: userDoc.id,
             docPath: `users/${userDoc.id}/watchlist/${itemDoc.id}`,
-            item: { ...(itemDoc.data as WatchlistItem), id: itemDoc.id },
+            item: { ...(itemDoc.data as unknown as WatchlistItem), id: itemDoc.id },
           });
         }
       }
@@ -293,11 +295,11 @@ export async function runWeeklyRatingSync(
               unmatched++;
               console.warn(`[rating-sync] Unmatched ${uid}/${item.id} (${item.name})`);
             }
-          } catch (err: any) {
+          } catch (err: unknown) {
             failed++;
             console.error(
               `[rating-sync] Failed ${uid}/${item.id} (${item.name}):`,
-              err?.message || err
+              err instanceof Error ? err.message : err
             );
           }
         })
@@ -341,12 +343,12 @@ export async function runWeeklyRatingSync(
       lastSuccessfulSyncAt,
       intervalDays: RATING_SYNC_INTERVAL_DAYS,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     await db
       .patchDoc(RATING_SYNC_DOC_PATH, {
         isRunning: false,
         finishedAt: Date.now(),
-        lastError: err?.message || String(err),
+        lastError: err instanceof Error ? err.message : String(err),
       })
       .catch(console.error);
     throw err;

@@ -1,7 +1,8 @@
 "use client"
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import { SearchResult, Season, SeasonStatus, WatchlistItem } from '@/lib/types';
+import { useModalFocus } from '@/lib/useModalFocus';
 import {
   createSeasonId,
   getNextSeasonNumber,
@@ -83,11 +84,37 @@ function getStatusMeta(status: SeasonStatus) {
 }
 
 export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerProps) {
-  const seasons = normalizeSeasons(item?.seasons);
-  const trackingActive = item ? isSeasonTrackingActive(item) : false;
-  const progress = item ? getSeasonProgress(item) : null;
+  return (
+    <AnimatePresence>
+      {item && (
+        <SeasonTrackerDialog
+          key={item.id}
+          item={item}
+          isOwner={isOwner}
+          onClose={onClose}
+          onSave={onSave}
+        />
+      )}
+    </AnimatePresence>
+  );
+}
 
-  const [newNumber, setNewNumber] = useState('1');
+function SeasonTrackerDialog({
+  item,
+  isOwner,
+  onClose,
+  onSave,
+}: {
+  item: WatchlistItem;
+  isOwner: boolean;
+  onClose: () => void;
+  onSave: (itemId: string, payload: SaveSeasonsPayload) => Promise<void>;
+}) {
+  const seasons = normalizeSeasons(item.seasons);
+  const trackingActive = isSeasonTrackingActive(item);
+  const progress = getSeasonProgress(item);
+
+  const [newNumber, setNewNumber] = useState(() => String(getNextSeasonNumber(seasons)));
   const [newName, setNewName] = useState('');
   const [newStatus, setNewStatus] = useState<SeasonStatus>('not_started');
   const [addError, setAddError] = useState<string | null>(null);
@@ -103,56 +130,30 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
   const [metadataError, setMetadataError] = useState<string | null>(null);
   const [metadataNotice, setMetadataNotice] = useState<string | null>(null);
   const [matchCandidates, setMatchCandidates] = useState<SearchResult[]>([]);
+  const panelRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!item) return;
-    const currentSeasons = normalizeSeasons(item.seasons);
-    setNewNumber(String(getNextSeasonNumber(currentSeasons)));
-    setNewName('');
-    setNewStatus('not_started');
-    setAddError(null);
-    setEditingId(null);
-    setEditError(null);
-    setConfirmDeleteId(null);
-    setMetadataError(null);
-    setMetadataNotice(null);
-    setMatchCandidates([]);
-  }, [item?.id]);
+  const handleModalEscape = useCallback(() => {
+    if (editingId) {
+      setEditingId(null);
+      setEditError(null);
+    } else if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+    } else {
+      onClose();
+    }
+  }, [editingId, confirmDeleteId, onClose]);
 
-  useEffect(() => {
-    if (!item) return;
-    setNewNumber(String(getNextSeasonNumber(seasons)));
-  }, [seasons.length, item?.id]);
+  useModalFocus(true, panelRef, handleModalEscape);
 
-  useEffect(() => {
-    if (!item) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (editingId) {
-        setEditingId(null);
-        setEditError(null);
-      } else if (confirmDeleteId) {
-        setConfirmDeleteId(null);
-      } else {
-        onClose();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [item, editingId, confirmDeleteId, onClose]);
-
-  const persist = async (payload: SaveSeasonsPayload) => {
-    if (!item || !isOwner || isSaving) return;
+  const persist = async (payload: SaveSeasonsPayload): Promise<boolean> => {
+    if (!isOwner || isSaving) return false;
     setIsSaving(true);
     try {
       await onSave(item.id, payload);
+      return true;
+    } catch {
+      // onSave surfaces user-facing toast feedback
+      return false;
     } finally {
       setIsSaving(false);
     }
@@ -162,7 +163,6 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     fetchedSeasons: Season[],
     providerUpdates: { tmdbId?: number | null; anilistId?: string | null }
   ) => {
-    if (!item) return;
     const { merged, addedCount, missingFromProviderCount } = mergeRefreshedSeasons(seasons, fetchedSeasons);
 
     await onSave(item.id, {
@@ -170,6 +170,7 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
       seasons: merged,
       ...providerUpdates,
     });
+    setNewNumber(String(getNextSeasonNumber(merged)));
 
     if (merged.length === 0) {
       setMetadataNotice('No numbered seasons found from metadata provider. You can add seasons manually below.');
@@ -279,7 +280,11 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     } catch (err) {
       console.error('Season metadata fetch error:', err);
       if (saveOnError) {
-        await onSave(item.id, { seasonTrackingEnabled: true, seasons });
+        try {
+          await onSave(item.id, { seasonTrackingEnabled: true, seasons });
+        } catch {
+          // onSave already surfaces toast feedback; keep metadataError visible
+        }
       }
       setMetadataError(fallbackErrorMessage);
     } finally {
@@ -359,10 +364,11 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     };
 
     const nextSeasons = normalizeSeasons([...seasons, added]);
-    await persist({ seasonTrackingEnabled: true, seasons: nextSeasons });
-    setNewName('');
-    setNewStatus('not_started');
-    setNewNumber(String(getNextSeasonNumber(nextSeasons)));
+    if (await persist({ seasonTrackingEnabled: true, seasons: nextSeasons })) {
+      setNewName('');
+      setNewStatus('not_started');
+      setNewNumber(String(getNextSeasonNumber(nextSeasons)));
+    }
   };
 
   const handleChangeSeasonStatus = async (seasonId: string, status: SeasonStatus) => {
@@ -405,41 +411,43 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
     );
 
     setEditError(null);
-    setEditingId(null);
-    await persist({ seasonTrackingEnabled: true, seasons: nextSeasons });
+    if (await persist({ seasonTrackingEnabled: true, seasons: nextSeasons })) {
+      setEditingId(null);
+    }
   };
 
   const handleDeleteSeason = async (seasonId: string) => {
     if (!isOwner || isSaving) return;
     const nextSeasons = seasons.filter((s) => s.id !== seasonId);
-    setConfirmDeleteId(null);
-    await persist({ seasonTrackingEnabled: true, seasons: nextSeasons });
+    if (await persist({ seasonTrackingEnabled: true, seasons: nextSeasons })) {
+      setConfirmDeleteId(null);
+    }
   };
 
   return (
-    <AnimatePresence>
-      {item && (
-        <motion.div
-          key="season-tracker-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
-          onClick={onClose}
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="season-tracker-title"
-        >
-          <motion.div
-            key="season-tracker-panel"
-            initial={{ opacity: 0, y: 24, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 24, scale: 0.98 }}
-            transition={{ duration: 0.18, ease: 'easeOut' }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xl bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
-          >
+    <motion.div
+      key="season-tracker-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.16 }}
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="season-tracker-title"
+    >
+      <motion.div
+        ref={panelRef}
+        tabIndex={-1}
+        key="season-tracker-panel"
+        initial={{ opacity: 0, y: 24, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 24, scale: 0.98 }}
+        transition={{ duration: 0.18, ease: 'easeOut' }}
+        onClick={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-xl bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden outline-none"
+      >
         <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="w-9 h-1 rounded-full bg-neutral-300 dark:bg-neutral-700" />
         </div>
@@ -672,8 +680,6 @@ export function SeasonTracker({ item, isOwner, onClose, onSave }: SeasonTrackerP
             </div>
           </motion.div>
         </motion.div>
-      )}
-    </AnimatePresence>
   );
 }
 
@@ -712,6 +718,7 @@ function SeasonSummaryCard({
             type="button"
             role="switch"
             aria-checked={trackingActive}
+            aria-label="Toggle season tracking"
             disabled={isBusy}
             onClick={onToggleTracking}
             className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 disabled:opacity-50 ${
@@ -779,6 +786,42 @@ function SeasonSummaryCard({
   );
 }
 
+function SeasonThumbnail({
+  imageUrl,
+  title,
+  size,
+}: {
+  imageUrl?: string | null;
+  title: string;
+  size: 'sm' | 'md';
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = Boolean(imageUrl && failedUrl === imageUrl);
+  const sizeClass = size === 'sm' ? 'w-8 h-11' : 'w-9 h-12';
+  const [w, h] = size === 'sm' ? [32, 44] : [36, 48];
+
+  if (!imageUrl || failed) {
+    return (
+      <div className={`${sizeClass} rounded bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center text-neutral-400 shrink-0`}>
+        <Layers className="w-3.5 h-3.5" />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={imageUrl}
+      alt={title}
+      width={w}
+      height={h}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailedUrl(imageUrl)}
+      className={`${sizeClass} rounded object-cover bg-neutral-200 dark:bg-neutral-800 shrink-0`}
+    />
+  );
+}
+
 function CandidateMatchPicker({
   candidates,
   disabled,
@@ -814,17 +857,7 @@ function CandidateMatchPicker({
             onClick={() => onSelect(candidate)}
             className="w-full flex items-center gap-3 p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800/80 transition-colors text-left cursor-pointer disabled:opacity-50"
           >
-            {candidate.imageUrl ? (
-              <img
-                src={candidate.imageUrl}
-                alt={candidate.title}
-                className="w-9 h-12 rounded object-cover bg-neutral-200 dark:bg-neutral-800 shrink-0"
-              />
-            ) : (
-              <div className="w-9 h-12 rounded bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center text-neutral-400 shrink-0">
-                <Layers className="w-3.5 h-3.5" />
-              </div>
-            )}
+            <SeasonThumbnail imageUrl={candidate.imageUrl} title={candidate.title} size="md" />
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-neutral-900 dark:text-white truncate">{candidate.title}</p>
               <div className="flex items-center gap-2 mt-0.5">
@@ -934,11 +967,7 @@ function SeasonCard({
       <div className="flex items-start justify-between gap-2.5">
         <div className="flex items-start gap-2.5 min-w-0 flex-1">
           {season.posterPath && (
-            <img
-              src={season.posterPath}
-              alt={season.name}
-              className="w-8 h-11 rounded object-cover bg-neutral-200 dark:bg-neutral-800 shrink-0"
-            />
+            <SeasonThumbnail imageUrl={season.posterPath} title={season.name} size="sm" />
           )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -1023,6 +1052,7 @@ function SeasonCard({
                 key={opt.value}
                 type="button"
                 disabled={isSaving}
+                aria-pressed={selected}
                 onClick={() => onChangeStatus(opt.value)}
                 className={`px-1.5 py-1 rounded-md text-[10px] sm:text-[11px] font-semibold transition-all flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
                   selected ? opt.activeClass : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'

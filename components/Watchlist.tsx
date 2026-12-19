@@ -16,13 +16,18 @@ import {
   matchesSecondaryFilter,
   getSecondaryFilterLabel,
   sanitizeCustomFilters,
+  parseClassificationCacheEntry,
+  createClassificationCacheEntry,
+  getWatchlistItemDedupeKey,
 } from '@/lib/filters';
 import { serializeSeasonsForFirestore } from '@/lib/seasonUtils';
 import { WatchlistItem } from './WatchlistItem';
 import type { SaveSeasonsPayload } from './SeasonTracker';
+import type { NewWatchlistItemInput } from './AddItemComposer';
 import { ThemeToggle } from './ThemeToggle';
+import { useModalFocus } from '@/lib/useModalFocus';
 import { findTMDBMatchId, resolveTMDBOriginCountries } from '@/lib/tmdb';
-import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
+import { fetchEnrichedMediaMetadata, WatchlistMetadataPatch } from '@/lib/metadataClient';
 import { resolveBookFormatTags } from '@/lib/books';
 import { toast } from 'sonner';
 import { LogOut, Share2, Film, Tv, Book, Popcorn, Loader2, Plus, X, Check, Globe, Search } from 'lucide-react';
@@ -40,6 +45,10 @@ const SeasonTracker = dynamic(
 );
 
 const ORIGIN_COUNTRY_CACHE_KEY = 'watchly_origin_countries_v1';
+const HAS_FIREBASE_CONFIG = Boolean(
+  process.env.NEXT_PUBLIC_FIREBASE_API_KEY &&
+    process.env.NEXT_PUBLIC_FIREBASE_API_KEY !== 'mock-api-key'
+);
 
 const PRIMARY_TABS: ReadonlyArray<{ id: Category | 'all'; label: string }> = [
   { id: 'all', label: 'all' },
@@ -60,17 +69,21 @@ function getOriginCacheKey(item: Pick<WatchlistItemType, 'type' | 'name' | 'rele
   return `${item.type}:${item.name.trim().toLowerCase()}:${item.releaseYear ?? ''}`;
 }
 
-function readOriginCache(): Record<string, string[]> {
+function readOriginCache(): Record<string, unknown> {
   if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(ORIGIN_COUNTRY_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
 }
 
-function writeOriginCache(cache: Record<string, string[]>) {
+function writeOriginCache(cache: Record<string, unknown>) {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(ORIGIN_COUNTRY_CACHE_KEY, JSON.stringify(cache));
@@ -89,25 +102,34 @@ export function Watchlist({
   initialCustomFilters?: CustomFiltersMap;
 }) {
   const [items, setItems] = useState<WatchlistItemType[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(HAS_FIREBASE_CONFIG);
   const [isOwner, setIsOwner] = useState(false);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [firebaseError, setFirebaseError] = useState(false);
+  const [authLoading, setAuthLoading] = useState(HAS_FIREBASE_CONFIG);
 
   const [activeTab, setActiveTab] = useState<Category | 'all'>('all');
   const [secondaryFilter, setSecondaryFilter] = useState<SecondaryFilter>('all');
   const [customFilters, setCustomFilters] = useState<CustomFiltersMap>(initialCustomFilters ?? {});
   const [isAddFilterOpen, setIsAddFilterOpen] = useState(false);
   const [resolvedCountries, setResolvedCountries] = useState<Record<string, string[]>>({});
-  const [isResolvingCountries, setIsResolvingCountries] = useState(false);
+  const [resolvingFilterKey, setResolvingFilterKey] = useState<string | null>(null);
   const [seasonTrackerItemId, setSeasonTrackerItemId] = useState<string | null>(null);
   const [hasOpenedSeasonTracker, setHasOpenedSeasonTracker] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(new Set());
 
   const deleteTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingDeleteIdsRef = useRef<Set<string>>(new Set());
+  const itemsRef = useRef<WatchlistItemType[]>([]);
+  const activeProfileUidRef = useRef(profileUid);
+  const inFlightEnrichIdsRef = useRef<Set<string>>(new Set());
+  const reportedDuplicatesRef = useRef<Set<string>>(new Set());
   const resolvedCountriesRef = useRef<Record<string, string[]>>({});
-  const resolveRunIdRef = useRef(0);
   const attemptedWriterBackfillRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    itemsRef.current = items;
+    pendingDeleteIdsRef.current = pendingDeleteIds;
+    activeProfileUidRef.current = profileUid;
+  }, [items, pendingDeleteIds, profileUid]);
 
   const router = useRouter();
 
@@ -117,8 +139,9 @@ export function Watchlist({
   }, []);
 
   useEffect(() => {
+    const timeouts = deleteTimeoutsRef.current;
     return () => {
-      deleteTimeoutsRef.current.forEach((timeout, id) => {
+      timeouts.forEach((timeout, id) => {
         clearTimeout(timeout);
         deleteDoc(doc(db, 'users', profileUid, 'watchlist', id)).catch(console.error);
       });
@@ -126,13 +149,7 @@ export function Watchlist({
   }, [profileUid]);
 
   useEffect(() => {
-    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
-    if (!apiKey || apiKey === 'mock-api-key') {
-      setFirebaseError(true);
-      setAuthLoading(false);
-      setLoading(false);
-      return;
-    }
+    if (!HAS_FIREBASE_CONFIG) return;
 
     const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
       setIsOwner(user?.uid === profileUid);
@@ -142,10 +159,12 @@ export function Watchlist({
   }, [profileUid]);
 
   useEffect(() => {
-    if (firebaseError) return;
+    if (!HAS_FIREBASE_CONFIG) return;
 
-    // Paint cached items right away on repeat visits while onSnapshot syncs live updates
-    if (typeof window !== 'undefined') {
+    // Paint cached items in the microtask queue before initial snapshot arrives without triggering cascading effect errors
+    let cachedLoaded = false;
+    void Promise.resolve().then(() => {
+      if (cachedLoaded || typeof window === 'undefined') return;
       try {
         const cachedRaw = window.localStorage.getItem(`watchly_items_v1_${profileUid}`);
         if (cachedRaw) {
@@ -158,7 +177,7 @@ export function Watchlist({
       } catch {
         // Ignore storage restrictions
       }
-    }
+    });
 
     const watchlistQuery = query(
       collection(db, 'users', profileUid, 'watchlist'),
@@ -168,6 +187,7 @@ export function Watchlist({
     const unsubscribeList = onSnapshot(
       watchlistQuery,
       (snapshot) => {
+        cachedLoaded = true;
         const docs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as WatchlistItemType));
         setItems(docs);
         setLoading(false);
@@ -178,6 +198,7 @@ export function Watchlist({
         }
       },
       (error) => {
+        cachedLoaded = true;
         console.error('Firestore error:', error);
         toast.error('Failed to load watchlist items.');
         setLoading(false);
@@ -200,28 +221,12 @@ export function Watchlist({
       unsubscribeList();
       unsubscribeUser();
     };
-  }, [profileUid, firebaseError]);
+  }, [profileUid]);
 
-  const handleAdd = async (data: {
-    name: string;
-    type: Category;
-    watched: boolean;
-    imageUrl?: string | null;
-    director?: string | null;
-    writer?: string | null;
-    leadActor?: string | null;
-    releaseYear?: string | null;
-    author?: string | null;
-    rating?: number | null;
-    tmdb_rating?: number | null;
-    imdb_rating?: number | null;
-    imdb_id?: string | null;
-    tmdbId?: number | null;
-    anilistId?: string | null;
-  }) => {
-    if (!isOwner) return;
+  const handleAdd = async (data: NewWatchlistItemInput): Promise<string | null> => {
+    if (!isOwner) return null;
     try {
-      await addDoc(collection(db, 'users', profileUid, 'watchlist'), {
+      const docRef = await addDoc(collection(db, 'users', profileUid, 'watchlist'), {
         name: data.name,
         type: data.type,
         watched: data.watched,
@@ -240,11 +245,53 @@ export function Watchlist({
         ...(data.anilistId ? { anilistId: data.anilistId } : {}),
       });
       toast.success('Added to watchlist');
+      return docRef.id;
     } catch (err) {
       console.error(err);
       toast.error('Failed to add item');
+      return null;
     }
   };
+
+  /** Applies background OMDb metadata safely without overwriting valid fields or deleted items. */
+  const handleEnrichItem = useCallback(
+    async (docId: string, patch: WatchlistMetadataPatch) => {
+      if (!isOwner || !docId || !patch) return;
+      if (activeProfileUidRef.current !== profileUid) return;
+      if (pendingDeleteIdsRef.current.has(docId) || inFlightEnrichIdsRef.current.has(docId)) return;
+
+      const currentItem = itemsRef.current.find((i) => i.id === docId);
+      const safePatch: Partial<Record<keyof WatchlistMetadataPatch, string | number>> = {};
+
+      for (const [key, value] of Object.entries(patch) as Array<
+        [keyof WatchlistMetadataPatch, string | number | null | undefined]
+      >) {
+        if (value === null || value === undefined || value === '') continue;
+        const existingValue = currentItem ? currentItem[key] : undefined;
+        const isExistingEmpty =
+          existingValue === null ||
+          existingValue === undefined ||
+          (typeof existingValue === 'string' && existingValue.trim() === '');
+
+        if (!currentItem || isExistingEmpty) {
+          safePatch[key] = value;
+        }
+      }
+
+      if (Object.keys(safePatch).length === 0) return;
+
+      inFlightEnrichIdsRef.current.add(docId);
+      try {
+        await updateDoc(doc(db, 'users', profileUid, 'watchlist', docId), safePatch);
+      } catch (err) {
+        // Optional enrichment failure must not surface errors after the primary add succeeded
+        console.warn(`Optional OMDb enrichment skipped for ${docId}:`, err);
+      } finally {
+        inFlightEnrichIdsRef.current.delete(docId);
+      }
+    },
+    [isOwner, profileUid]
+  );
 
   const handleToggle = useCallback(
     async (id: string, current: boolean) => {
@@ -263,7 +310,7 @@ export function Watchlist({
     async (itemId: string, payload: SaveSeasonsPayload) => {
       if (!isOwner) return;
       try {
-        const updatePayload: Record<string, any> = {
+        const updatePayload: Record<string, unknown> = {
           seasonTrackingEnabled: payload.seasonTrackingEnabled,
           seasons: serializeSeasonsForFirestore(payload.seasons),
         };
@@ -293,7 +340,7 @@ export function Watchlist({
     (id: string, name?: string) => {
       if (!isOwner) return;
 
-      const targetItem = items.find((i) => i.id === id);
+      const targetItem = itemsRef.current.find((i) => i.id === id);
       const itemName = name || targetItem?.name || 'Item';
 
       setPendingDeleteIds((prev) => new Set(prev).add(id));
@@ -335,23 +382,35 @@ export function Watchlist({
         },
       });
     },
-    [isOwner, items, profileUid]
+    [isOwner, profileUid]
   );
 
-  const handleShare = () => {
-    navigator.clipboard.writeText(window.location.href);
-    toast.success('Link copied to clipboard!');
+  const handleShare = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(window.location.href);
+      toast.success('Link copied to clipboard!');
+    } catch {
+      toast.error('Could not copy link. Please copy it from the address bar.');
+    }
   };
 
   const handleLogout = async () => {
     try {
-      window.localStorage.removeItem('watchly_auth_username');
-    } catch {
-      // Ignore storage restrictions
+      try {
+        window.localStorage.removeItem('watchly_auth_username');
+      } catch {
+        // Ignore storage restrictions
+      }
+      await signOut(auth);
+      toast.success('Logged out');
+      router.push('/');
+    } catch (err) {
+      console.error('Logout error:', err);
+      toast.error('Failed to log out. Please try again.');
     }
-    await signOut(auth);
-    toast.success('Logged out');
-    router.push('/');
   };
 
   const activeCategoryCustomFilters = useMemo<ReadonlyArray<CustomCountryFilter>>(() => {
@@ -403,16 +462,33 @@ export function Watchlist({
     [isOwner, activeTab, customFilters, profileUid, secondaryFilter]
   );
 
-  const uniqueItems = useMemo(() => {
+  const { uniqueItems, duplicateEntries } = useMemo(() => {
     const seen = new Set<string>();
-    return items.filter((item) => {
-      if (pendingDeleteIds.has(item.id)) return false;
-      const dedupeKey = `${item.name.toLowerCase().trim()}-${normalizeCategoryKey(item.type)}`;
-      if (seen.has(dedupeKey)) return false;
+    const unique: WatchlistItemType[] = [];
+    const duplicates: Array<{ id: string; dedupeKey: string }> = [];
+
+    for (const item of items) {
+      if (pendingDeleteIds.has(item.id)) continue;
+      const dedupeKey = getWatchlistItemDedupeKey(item);
+      if (seen.has(dedupeKey)) {
+        duplicates.push({ id: item.id, dedupeKey });
+        continue;
+      }
       seen.add(dedupeKey);
-      return true;
-    });
+      unique.push(item);
+    }
+
+    return { uniqueItems: unique, duplicateEntries: duplicates };
   }, [items, pendingDeleteIds]);
+
+  useEffect(() => {
+    for (const dup of duplicateEntries) {
+      if (!reportedDuplicatesRef.current.has(dup.id)) {
+        reportedDuplicatesRef.current.add(dup.id);
+        console.info(`[Watchlist] Duplicate entry detected for display (${dup.dedupeKey}): doc ${dup.id}`);
+      }
+    }
+  }, [duplicateEntries]);
 
   const handleTabChange = useCallback(
     (tab: Category | 'all') => {
@@ -430,89 +506,100 @@ export function Watchlist({
     );
   }, [uniqueItems, activeTab]);
 
-  // Resolve country/format tags lazily only when viewing a tab with secondary filters
+  const needsClassification =
+    HAS_FIREBASE_CONFIG &&
+    !loading &&
+    hasSecondaryFilters(activeTab) &&
+    secondaryFilter !== 'all' &&
+    tabItems.length > 0;
+  const activeClassificationKey = needsClassification ? `${activeTab}:${secondaryFilter}` : null;
+  const isResolvingCountries = Boolean(
+    activeClassificationKey && resolvingFilterKey === activeClassificationKey
+  );
+
+  // Only classify items when a specific secondary filter (not 'all') is active
   useEffect(() => {
-    if (firebaseError || loading || !hasSecondaryFilters(activeTab) || tabItems.length === 0) {
-      resolveRunIdRef.current++;
-      setIsResolvingCountries(false);
-      return;
-    }
+    if (!activeClassificationKey) return;
 
-    const cache = readOriginCache();
-    const cachedPatch: Record<string, string[]> = {};
-    const toFetch: WatchlistItemType[] = [];
+    const controller = new AbortController();
 
-    for (const item of tabItems) {
-      if (resolvedCountriesRef.current[item.id] !== undefined) continue;
-      const cached = cache[getOriginCacheKey(item)];
-      if (Array.isArray(cached) && cached.length > 0) {
-        cachedPatch[item.id] = cached;
-      } else {
-        toFetch.push(item);
+    void (async () => {
+      const now = Date.now();
+      const cache = readOriginCache();
+      const cachedPatch: Record<string, string[]> = {};
+      const toFetch: WatchlistItemType[] = [];
+
+      for (const item of tabItems) {
+        if (resolvedCountriesRef.current[item.id] !== undefined) continue;
+        const parsed = parseClassificationCacheEntry(cache[getOriginCacheKey(item)], now);
+        if (parsed) {
+          cachedPatch[item.id] = parsed.tags;
+        } else {
+          toFetch.push(item);
+        }
       }
-    }
 
-    if (Object.keys(cachedPatch).length > 0) {
-      mergeResolvedCountries(cachedPatch);
-    }
+      if (Object.keys(cachedPatch).length > 0) {
+        mergeResolvedCountries(cachedPatch);
+      }
 
-    if (toFetch.length === 0) {
-      setIsResolvingCountries(false);
-      return;
-    }
+      if (toFetch.length === 0 || controller.signal.aborted) {
+        return;
+      }
 
-    const runId = ++resolveRunIdRef.current;
-    setIsResolvingCountries(true);
-
-    (async () => {
+      setResolvingFilterKey(activeClassificationKey);
       try {
         const BATCH_SIZE = 8;
-        const updatedCache = { ...cache };
+        const updatedCache: Record<string, unknown> = { ...cache };
 
         for (let i = 0; i < toFetch.length; i += BATCH_SIZE) {
-          if (resolveRunIdRef.current !== runId) break;
+          if (controller.signal.aborted) break;
           const batch = toFetch.slice(i, i + BATCH_SIZE);
           const results = await Promise.all(
             batch.map(async (item) => ({
               item,
               tags:
                 item.type === 'movie' || item.type === 'series'
-                  ? await resolveTMDBOriginCountries(item)
-                  : await resolveBookFormatTags(item),
+                  ? await resolveTMDBOriginCountries(item, { signal: controller.signal })
+                  : await resolveBookFormatTags(item, { signal: controller.signal }),
             }))
           );
 
-          if (resolveRunIdRef.current !== runId) break;
+          if (controller.signal.aborted) break;
 
           const statePatch: Record<string, string[]> = {};
+          let cacheMutated = false;
+
           for (const { item, tags } of results) {
+            // Leave API failures uncached so they remain retryable later
             if (tags === null) continue;
             statePatch[item.id] = tags;
-            if (tags.length > 0) {
-              updatedCache[getOriginCacheKey(item)] = tags;
-            }
+            updatedCache[getOriginCacheKey(item)] = createClassificationCacheEntry(tags);
+            cacheMutated = true;
           }
 
           if (Object.keys(statePatch).length > 0) {
             mergeResolvedCountries(statePatch);
+          }
+          if (cacheMutated) {
             writeOriginCache(updatedCache);
           }
         }
       } finally {
-        if (resolveRunIdRef.current === runId) {
-          setIsResolvingCountries(false);
+        if (!controller.signal.aborted) {
+          setResolvingFilterKey((prev) => (prev === activeClassificationKey ? null : prev));
         }
       }
     })();
 
     return () => {
-      resolveRunIdRef.current++;
+      controller.abort();
     };
-  }, [tabItems, activeTab, firebaseError, loading, mergeResolvedCountries]);
+  }, [tabItems, activeClassificationKey, mergeResolvedCountries]);
 
   // Backfill writer/director for unmigrated P-Drama entries when the signed-in owner views Series
   useEffect(() => {
-    if (!isOwner || authLoading || loading || firebaseError) return;
+    if (!isOwner || authLoading || loading || !HAS_FIREBASE_CONFIG) return;
 
     const unmigratedPDramas = uniqueItems.filter((item) => {
       if (item.type !== 'series') return false;
@@ -534,7 +621,12 @@ export function Watchlist({
             releaseYear: item.releaseYear,
             type: 'series',
           });
-          const patch: Record<string, any> = { writer: enriched.writer ?? null };
+          const patch: {
+            writer: string | null;
+            director?: string | null;
+            tmdbId?: number;
+            imdb_id?: string | null;
+          } = { writer: enriched.writer ?? null };
           if (!enriched.writer && !item.director && enriched.director) {
             patch.director = enriched.director;
           }
@@ -546,7 +638,7 @@ export function Watchlist({
         }
       }
     })();
-  }, [isOwner, authLoading, loading, firebaseError, uniqueItems, resolvedCountries, profileUid]);
+  }, [isOwner, authLoading, loading, uniqueItems, resolvedCountries, profileUid]);
 
   const filteredItems = useMemo(() => {
     if (!hasSecondaryFilters(activeTab) || secondaryFilter === 'all') {
@@ -565,6 +657,33 @@ export function Watchlist({
   const pendingItems = useMemo(() => filteredItems.filter((item) => !item.watched), [filteredItems]);
   const finishedItems = useMemo(() => filteredItems.filter((item) => item.watched), [filteredItems]);
 
+  // Single-pass grouping keeps All-tab rendering O(N) and preserves array identities for StatusGridSection
+  const groupedByCategory = useMemo(() => {
+    const groups: Record<
+      Category,
+      { total: number; pending: WatchlistItemType[]; finished: WatchlistItemType[] }
+    > = {
+      movie: { total: 0, pending: [], finished: [] },
+      series: { total: 0, pending: [], finished: [] },
+      anime: { total: 0, pending: [], finished: [] },
+      books: { total: 0, pending: [], finished: [] },
+    };
+
+    for (const item of uniqueItems) {
+      const cat = normalizeCategoryKey(item.type);
+      const bucket = groups[cat];
+      if (!bucket) continue;
+      bucket.total += 1;
+      if (item.watched) {
+        bucket.finished.push(item);
+      } else {
+        bucket.pending.push(item);
+      }
+    }
+
+    return groups;
+  }, [uniqueItems]);
+
   const seasonTrackerItem = useMemo(
     () =>
       seasonTrackerItemId && !pendingDeleteIds.has(seasonTrackerItemId)
@@ -573,16 +692,7 @@ export function Watchlist({
     [items, pendingDeleteIds, seasonTrackerItemId]
   );
 
-  // Only wait for Firestore items on initial render; auth resolves in the background without blocking public visitors
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <Loader2 className="w-8 h-8 animate-spin text-neutral-400" />
-      </div>
-    );
-  }
-
-  if (firebaseError) {
+  if (!HAS_FIREBASE_CONFIG) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
         <div className="p-8 text-center bg-red-50 dark:bg-red-950/30 rounded-2xl border border-red-200 dark:border-red-900/50 max-w-md w-full">
@@ -591,6 +701,15 @@ export function Watchlist({
             Please add your Firebase config to the environment variables to view this watchlist.
           </p>
         </div>
+      </div>
+    );
+  }
+
+  // Only wait for Firestore items on initial render; auth resolves in the background without blocking public visitors
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Loader2 className="w-8 h-8 animate-spin text-neutral-400" />
       </div>
     );
   }
@@ -622,8 +741,9 @@ export function Watchlist({
             (isOwner ? (
               <button
                 onClick={handleLogout}
-                className="p-2 hover:bg-red-500/10 text-red-500 rounded-lg transition-all"
+                className="p-2 hover:bg-red-500/10 text-red-500 rounded-lg transition-all cursor-pointer"
                 aria-label="Logout"
+                title="Logout"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -649,12 +769,18 @@ export function Watchlist({
 
       {isOwner && (
         <div className="space-y-4 relative z-20 mb-6">
-          <AddItemComposer onAdd={handleAdd} activeTab={activeTab} />
+          <AddItemComposer
+            onAdd={handleAdd}
+            onEnrichItem={handleEnrichItem}
+            activeTab={activeTab}
+          />
         </div>
       )}
 
       {/* Primary Tabs */}
       <div
+        role="tablist"
+        aria-label="Watchlist categories"
         className={`grid grid-cols-5 sm:flex sm:justify-center gap-1 sm:gap-2 pb-2 border-b border-neutral-200/40 dark:border-neutral-800/40 px-1 sm:px-0 ${
           hasSecondaryFilters(activeTab) ? 'mb-3 sm:mb-4' : 'mb-6 sm:mb-8'
         }`}
@@ -662,12 +788,15 @@ export function Watchlist({
         {PRIMARY_TABS.map(({ id, label }) => (
           <button
             key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
             onMouseDown={(e) => {
               e.preventDefault();
               handleTabChange(id);
             }}
             onClick={() => handleTabChange(id)}
-            className={`flex items-center justify-center sm:flex-none text-center px-1 sm:px-4 py-1.5 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap capitalize ${
+            className={`flex items-center justify-center sm:flex-none text-center px-1 sm:px-4 py-1.5 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap capitalize cursor-pointer ${
               activeTab === id
                 ? 'bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 shadow-sm'
                 : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800'
@@ -778,17 +907,12 @@ export function Watchlist({
         {activeTab === 'all' ? (
           <div className="space-y-8 sm:space-y-12">
             {CATEGORIES.map((category) => {
-              const categoryItems = uniqueItems.filter(
-                (i) => normalizeCategoryKey(i.type) === category
-              );
-              if (categoryItems.length === 0) return null;
-
-              const pending = categoryItems.filter((i) => !i.watched);
-              const finished = categoryItems.filter((i) => i.watched);
+              const { total, pending, finished } = groupedByCategory[category];
+              if (total === 0) return null;
 
               return (
                 <div key={category} className="space-y-6 sm:space-y-8">
-                  <CategoryHeader category={category} count={categoryItems.length} />
+                  <CategoryHeader category={category} count={total} />
 
                   {pending.length > 0 && (
                     <StatusGridSection
@@ -909,6 +1033,8 @@ export function Watchlist({
 }
 
 function CategoryHeader({ category, count }: { category: Category; count: number }) {
+  const [animeIconError, setAnimeIconError] = useState(false);
+
   return (
     <div className="flex items-baseline justify-between border-b border-neutral-200 dark:border-neutral-800 pb-2 sm:pb-4 mb-1 sm:mb-2">
       <h2 className="flex items-center gap-2 text-lg sm:text-2xl font-bold capitalize text-neutral-900 dark:text-white">
@@ -926,11 +1052,20 @@ function CategoryHeader({ category, count }: { category: Category; count: number
           </>
         ) : category === 'anime' ? (
           <>
-            <img
-              src="https://static.thenounproject.com/png/straw-hat-pirates-icon-5421603-512.png"
-              alt="Anime"
-              className="w-6 h-6 dark:invert"
-            />{' '}
+            {animeIconError ? (
+              <Popcorn className="w-6 h-6" />
+            ) : (
+              <img
+                src="https://static.thenounproject.com/png/straw-hat-pirates-icon-5421603-512.png"
+                alt=""
+                aria-hidden="true"
+                width={24}
+                height={24}
+                decoding="async"
+                onError={() => setAnimeIconError(true)}
+                className="w-6 h-6 dark:invert"
+              />
+            )}{' '}
             Anime
           </>
         ) : (
@@ -939,12 +1074,12 @@ function CategoryHeader({ category, count }: { category: Category; count: number
           </>
         )}
       </h2>
-      <span className="text-neutral-400 dark:text-neutral-500 font-normal text-lg">({count})</span>
+      <span className="text-neutral-500 dark:text-neutral-400 font-normal text-lg">({count})</span>
     </div>
   );
 }
 
-function StatusGridSection({
+const StatusGridSection = React.memo(function StatusGridSection({
   status,
   items,
   isOwner,
@@ -1000,7 +1135,7 @@ function StatusGridSection({
       </div>
     </section>
   );
-}
+});
 
 function CountryFilterModal({
   isOpen,
@@ -1020,6 +1155,10 @@ function CountryFilterModal({
   const [label, setLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useModalFocus(isOpen, dialogRef, onClose, searchInputRef);
 
   const availableChoices = useMemo(
     () => getAvailableCountryChoices(category, existingCustomFilters),
@@ -1038,19 +1177,6 @@ function CountryFilterModal({
       )
       .slice(0, 24);
   }, [availableChoices, searchTerm]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setSearchTerm('');
-    setSelectedChoice(null);
-    setLabel('');
-    setError(null);
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -1096,8 +1222,10 @@ function CountryFilterModal({
       aria-labelledby="custom-filter-modal-title"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-md bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden"
+        className="w-full sm:max-w-md bg-white dark:bg-[#121316] border border-neutral-200 dark:border-neutral-800 rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden outline-none"
       >
         <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="w-9 h-1 rounded-full bg-neutral-300 dark:bg-neutral-700" />
@@ -1133,11 +1261,11 @@ function CountryFilterModal({
           <div className="relative">
             <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Search country (e.g. Turkey, China, Japan...)"
-              autoFocus
               className="w-full pl-9 pr-3 py-2 rounded-xl bg-neutral-100/70 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 focus:border-indigo-500 outline-none text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400"
             />
           </div>

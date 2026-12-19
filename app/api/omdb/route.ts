@@ -31,10 +31,11 @@ export async function GET(req: NextRequest) {
       type,
     });
     return NextResponse.json({ metadata });
-  } catch (error: any) {
-    console.error('OMDb API route error:', error?.message || error);
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : '';
+    console.error('OMDb API route error:', message || error);
     return NextResponse.json(
-      { error: error?.message || 'OMDb API request failed.' },
+      { error: message || 'OMDb API request failed.' },
       { status: 502 }
     );
   }

@@ -1,12 +1,49 @@
 import axios from 'axios';
-import { SearchResult, Season } from './types';
-import { cleanQuery } from './tmdb';
+import { Category, SearchResult, Season } from './types';
+import { cleanQuery, isRequestCanceled } from './tmdb';
 import { createSeasonId } from './seasonUtils';
 
 const ANILIST_API_URL = 'https://graphql.anilist.co';
 
-export async function searchAniListOptions(query: string, mediaType: 'ANIME' | 'MANGA' = 'ANIME'): Promise<SearchResult[]> {
-  if (!query) return [];
+interface AniListStaffEdge {
+  role?: string | null;
+  node?: { name?: { full?: string | null } | null } | null;
+}
+
+interface AniListSearchMedia {
+  id: number;
+  title?: { romaji?: string | null; english?: string | null } | null;
+  startDate?: { year?: number | null } | null;
+  averageScore?: number | null;
+  coverImage?: { large?: string | null } | null;
+  staff?: { edges?: AniListStaffEdge[] | null } | null;
+}
+
+interface AniListSeasonMediaNode {
+  id: number;
+  type?: string | null;
+  format?: string | null;
+  episodes?: number | null;
+  startDate?: { year?: number | null; month?: number | null; day?: number | null } | null;
+  title?: { romaji?: string | null; english?: string | null } | null;
+  coverImage?: { medium?: string | null; large?: string | null } | null;
+}
+
+interface AniListMediaWithRelations extends AniListSeasonMediaNode {
+  relations?: {
+    edges?: Array<{
+      relationType?: string | null;
+      node?: AniListSeasonMediaNode | null;
+    }> | null;
+  } | null;
+}
+
+export async function searchAniListOptions(
+  query: string,
+  mediaType: 'ANIME' | 'MANGA' = 'ANIME',
+  options?: { signal?: AbortSignal }
+): Promise<SearchResult[]> {
+  if (!query || options?.signal?.aborted) return [];
   const cleanedQuery = cleanQuery(query);
 
   const graphqlQuery = `
@@ -52,40 +89,45 @@ export async function searchAniListOptions(query: string, mediaType: 'ANIME' | '
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
+        timeout: 6000,
+        signal: options?.signal,
       }
     );
 
-    const mediaList = response.data?.data?.Page?.media || [];
-    
-    return mediaList.map((item: any) => {
-      let author = undefined;
-      if (item.staff && item.staff.edges) {
-        const creatorEdge = item.staff.edges.find((edge: any) => 
-          edge.role?.toLowerCase().includes('original creator') || 
-          edge.role?.toLowerCase().includes('story') || 
-          edge.role?.toLowerCase().includes('art') || 
+    const mediaList: AniListSearchMedia[] = response.data?.data?.Page?.media || [];
+
+    return mediaList.map((item) => {
+      let author: string | undefined = undefined;
+      if (item.staff?.edges) {
+        const creatorEdge = item.staff.edges.find((edge) =>
+          edge.role?.toLowerCase().includes('original creator') ||
+          edge.role?.toLowerCase().includes('story') ||
+          edge.role?.toLowerCase().includes('art') ||
           edge.role?.toLowerCase().includes('director')
         );
-        if (creatorEdge && creatorEdge.node && creatorEdge.node.name) {
+        if (creatorEdge?.node?.name?.full) {
           author = creatorEdge.node.name.full;
-        } else if (item.staff.edges.length > 0 && item.staff.edges[0].node && item.staff.edges[0].node.name) {
+        } else if (item.staff.edges[0]?.node?.name?.full) {
           author = item.staff.edges[0].node.name.full;
         }
       }
 
+      const resultType: Category = mediaType === 'MANGA' ? 'books' : 'anime';
       return {
         id: item.id.toString(),
-        title: item.title.english || item.title.romaji || 'Unknown Title',
+        title: item.title?.english || item.title?.romaji || 'Unknown Title',
         releaseYear: item.startDate?.year ? item.startDate.year.toString() : undefined,
         imageUrl: item.coverImage?.large || null,
         source: 'AniList',
-        type: (mediaType === 'MANGA' ? 'books' : 'anime') as any,
+        type: resultType,
         author,
         rating: item.averageScore ? item.averageScore / 10 : null,
       };
     });
   } catch (error) {
-    console.error('AniList API error:', error);
+    if (!isRequestCanceled(error)) {
+      console.error('AniList API error:', error);
+    }
     return [];
   }
 }
@@ -111,7 +153,7 @@ function isPartOrCour(title: string): boolean {
   return /\b(?:part|cour)\s*[2-9]\b|\b(?:2nd|3rd|4th)\s+(?:part|cour)\b/i.test(title);
 }
 
-async function fetchAniListMediaWithRelations(id: number): Promise<any | null> {
+async function fetchAniListMediaWithRelations(id: number): Promise<AniListMediaWithRelations | null> {
   const graphqlQuery = `
     query ($id: Int) {
       Media(id: $id, type: ANIME) {
@@ -189,7 +231,7 @@ export async function fetchAniListAnimeSeasons(anilistId: string): Promise<Seaso
     return [];
   }
 
-  const chain: any[] = [root];
+  const chain: AniListMediaWithRelations[] = [root];
   const visited = new Set<number>([root.id]);
   let current = root;
   const MAX_HOPS = 12;
@@ -197,14 +239,15 @@ export async function fetchAniListAnimeSeasons(anilistId: string): Promise<Seaso
   for (let hop = 0; hop < MAX_HOPS; hop++) {
     const sequels = (current.relations?.edges || [])
       .filter(
-        (e: any) =>
+        (e): e is { relationType: string; node: AniListSeasonMediaNode } =>
           e?.relationType === 'SEQUEL' &&
           e?.node?.type === 'ANIME' &&
           (e?.node?.format === 'TV' || e?.node?.format === 'TV_SHORT') &&
+          Boolean(e.node?.id) &&
           !visited.has(e.node.id)
       )
-      .map((e: any) => e.node)
-      .sort((a: any, b: any) => (a.startDate?.year || 9999) - (b.startDate?.year || 9999));
+      .map((e) => e.node)
+      .sort((a, b) => (a.startDate?.year || 9999) - (b.startDate?.year || 9999));
 
     if (sequels.length === 0) break;
     const nextNode = sequels[0];

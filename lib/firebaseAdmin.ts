@@ -7,10 +7,26 @@ export interface ServiceAccountConfig {
   privateKey: string;
 }
 
+export type FirestoreRestValue =
+  | { nullValue: null }
+  | { stringValue: string }
+  | { booleanValue: boolean }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { timestampValue: string }
+  | { arrayValue: { values?: FirestoreRestValue[] } }
+  | { mapValue: { fields?: Record<string, FirestoreRestValue> } };
+
 export interface FirestoreRestDocument {
   name: string;
   id: string;
-  data: Record<string, any>;
+  data: Record<string, unknown>;
+  updateTime?: string;
+}
+
+interface RawFirestoreDocument {
+  name: string;
+  fields?: Record<string, FirestoreRestValue>;
   updateTime?: string;
 }
 
@@ -56,27 +72,28 @@ function base64UrlEncode(input: string | Buffer): string {
     .replace(/\//g, '_');
 }
 
-function fromFirestoreValue(val: any): any {
+function fromFirestoreValue(val: unknown): unknown {
   if (!val || typeof val !== 'object') return null;
-  if ('nullValue' in val) return null;
-  if ('stringValue' in val) return val.stringValue;
-  if ('booleanValue' in val) return Boolean(val.booleanValue);
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('timestampValue' in val) return Date.parse(val.timestampValue);
-  if ('arrayValue' in val) {
-    return Array.isArray(val.arrayValue?.values)
-      ? val.arrayValue.values.map(fromFirestoreValue)
-      : [];
+  const v = val as Record<string, unknown>;
+  if ('nullValue' in v) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('timestampValue' in v && typeof v.timestampValue === 'string') return Date.parse(v.timestampValue);
+  if ('arrayValue' in v) {
+    const arrVal = v.arrayValue as { values?: unknown[] } | undefined;
+    return Array.isArray(arrVal?.values) ? arrVal.values.map(fromFirestoreValue) : [];
   }
-  if ('mapValue' in val) {
-    return fromFirestoreFields(val.mapValue?.fields);
+  if ('mapValue' in v) {
+    const mapVal = v.mapValue as { fields?: Record<string, FirestoreRestValue> } | undefined;
+    return fromFirestoreFields(mapVal?.fields);
   }
   return null;
 }
 
-function fromFirestoreFields(fields: Record<string, any> | undefined): Record<string, any> {
-  const out: Record<string, any> = {};
+function fromFirestoreFields(fields: Record<string, FirestoreRestValue> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   if (!fields) return out;
   for (const [k, v] of Object.entries(fields)) {
     out[k] = fromFirestoreValue(v);
@@ -84,7 +101,7 @@ function fromFirestoreFields(fields: Record<string, any> | undefined): Record<st
   return out;
 }
 
-function toFirestoreValue(val: any): any {
+function toFirestoreValue(val: unknown): FirestoreRestValue {
   if (val === null || val === undefined) return { nullValue: null };
   if (typeof val === 'string') return { stringValue: val };
   if (typeof val === 'boolean') return { booleanValue: val };
@@ -95,13 +112,13 @@ function toFirestoreValue(val: any): any {
     return { arrayValue: { values: val.map(toFirestoreValue) } };
   }
   if (typeof val === 'object') {
-    return { mapValue: { fields: toFirestoreFields(val) } };
+    return { mapValue: { fields: toFirestoreFields(val as Record<string, unknown>) } };
   }
   return { stringValue: String(val) };
 }
 
-function toFirestoreFields(obj: Record<string, any>): Record<string, any> {
-  const fields: Record<string, any> = {};
+function toFirestoreFields(obj: Record<string, unknown>): Record<string, FirestoreRestValue> {
+  const fields: Record<string, FirestoreRestValue> = {};
   for (const [k, v] of Object.entries(obj)) {
     if (v === undefined) continue;
     fields[k] = toFirestoreValue(v);
@@ -198,7 +215,7 @@ export class AdminFirestoreClient {
         headers: { Authorization: `Bearer ${token}` },
         timeout: 10000,
       });
-      const rawDocs: any[] = Array.isArray(res.data?.documents) ? res.data.documents : [];
+      const rawDocs: RawFirestoreDocument[] = Array.isArray(res.data?.documents) ? res.data.documents : [];
       for (const d of rawDocs) {
         const name: string = d.name;
         docs.push({
@@ -216,7 +233,7 @@ export class AdminFirestoreClient {
 
   async patchDoc(
     docPath: string,
-    patch: Record<string, any>,
+    patch: Record<string, unknown>,
     precondition?: { exists?: boolean; updateTime?: string }
   ): Promise<boolean> {
     const token = await this.getAccessToken();

@@ -9,24 +9,23 @@ import { checkUsernameExists, createUserDocument, getUsernameByUid } from '@/lib
 import { toast } from 'sonner';
 import { Loader2, User, Mail, Lock } from 'lucide-react';
 
+const HAS_FIREBASE_CONFIG = Boolean(
+  process.env.NEXT_PUBLIC_FIREBASE_API_KEY &&
+    process.env.NEXT_PUBLIC_FIREBASE_API_KEY !== 'mock-api-key'
+);
+
 export function AuthPanel() {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
   const [loading, setLoading] = useState(false);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [firebaseError, setFirebaseError] = useState(false);
+  const [authLoading, setAuthLoading] = useState(HAS_FIREBASE_CONFIG);
   const [errorMessage, setErrorMessage] = useState('');
   const router = useRouter();
 
   useEffect(() => {
-    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
-    if (!apiKey || apiKey === 'mock-api-key') {
-      setFirebaseError(true);
-      setAuthLoading(false);
-      return;
-    }
+    if (!HAS_FIREBASE_CONFIG) return;
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) {
@@ -119,15 +118,25 @@ export function AuthPanel() {
         toast.success('Account created successfully!');
         router.push(`/${cleanUsername}`);
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('Auth error:', error);
-      let errorMsg = error.message || 'An error occurred during authentication.';
-      if (error.code === 'auth/invalid-credential' || error.code === 'auth/wrong-password' || error.code === 'auth/user-not-found') {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code ?? '')
+          : '';
+      let errorMsg = 'Unable to sign in right now. Please check your details and try again.';
+      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         errorMsg = 'Incorrect email or password.';
-      } else if (error.code === 'auth/email-already-in-use') {
+      } else if (code === 'auth/email-already-in-use') {
         errorMsg = 'This email is already in use.';
-      } else if (error.code === 'auth/weak-password') {
+      } else if (code === 'auth/weak-password') {
         errorMsg = 'Password should be at least 6 characters.';
+      } else if (code === 'auth/invalid-email') {
+        errorMsg = 'Please enter a valid email address.';
+      } else if (code === 'auth/too-many-requests') {
+        errorMsg = 'Too many attempts. Please wait a moment and try again.';
+      } else if (code === 'auth/network-request-failed') {
+        errorMsg = 'Network error. Please check your connection and try again.';
       }
       setErrorMessage(errorMsg);
     } finally {
@@ -143,7 +152,7 @@ export function AuthPanel() {
     );
   }
 
-  if (firebaseError) {
+  if (!HAS_FIREBASE_CONFIG) {
     return (
       <div className="p-8 text-center bg-red-50 dark:bg-red-950/30 rounded-2xl border border-red-200 dark:border-red-900/50">
         <h3 className="text-red-800 dark:text-red-400 font-medium mb-2">Firebase Configuration Missing</h3>
@@ -160,7 +169,10 @@ export function AuthPanel() {
       <form onSubmit={handleSubmit} className="space-y-5">
         {!isLogin && (
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1">
+            <label
+              htmlFor="auth-username"
+              className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1"
+            >
               Username
             </label>
             <div className="relative">
@@ -168,6 +180,7 @@ export function AuthPanel() {
                 <User className="w-4.5 h-4.5" />
               </span>
               <input
+                id="auth-username"
                 type="text"
                 required
                 value={username}
@@ -180,7 +193,10 @@ export function AuthPanel() {
         )}
         
         <div>
-          <label className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1">
+          <label
+            htmlFor="auth-email"
+            className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1"
+          >
             Email address
           </label>
           <div className="relative">
@@ -188,6 +204,7 @@ export function AuthPanel() {
               <Mail className="w-4.5 h-4.5" />
             </span>
             <input
+              id="auth-email"
               type="email"
               required
               value={email}
@@ -199,7 +216,10 @@ export function AuthPanel() {
         </div>
 
         <div>
-          <label className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1">
+          <label
+            htmlFor="auth-password"
+            className="block text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-1.5 px-1"
+          >
             Password
           </label>
           <div className="relative">
@@ -207,6 +227,7 @@ export function AuthPanel() {
               <Lock className="w-4.5 h-4.5" />
             </span>
             <input
+              id="auth-password"
               type="password"
               required
               value={password}

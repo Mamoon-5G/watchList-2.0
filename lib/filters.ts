@@ -1,4 +1,88 @@
-import { Category, CustomCountryFilter, CustomFiltersMap } from './types';
+import { Category, CustomCountryFilter, CustomFiltersMap, WatchlistItem } from './types';
+
+export const RESOLVED_CLASSIFICATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const NEGATIVE_CLASSIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface ClassificationCacheEntry {
+  status: 'resolved' | 'empty';
+  tags: string[];
+  checkedAt: number;
+}
+
+function normalizeTagList(raw: unknown[]): string[] {
+  return raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+}
+
+/**
+ * Parses a classification cache record (supporting both structured TTL entries and legacy arrays),
+ * returning null for malformed or expired entries so stale/invalid entries are refreshed safely.
+ */
+export function parseClassificationCacheEntry(
+  raw: unknown,
+  now = Date.now()
+): ClassificationCacheEntry | null {
+  if (Array.isArray(raw)) {
+    const tags = normalizeTagList(raw);
+    return tags.length > 0 ? { status: 'resolved', tags, checkedAt: now } : null;
+  }
+
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<ClassificationCacheEntry>;
+  if (candidate.status !== 'resolved' && candidate.status !== 'empty') return null;
+  if (!Array.isArray(candidate.tags)) return null;
+  if (typeof candidate.checkedAt !== 'number' || !Number.isFinite(candidate.checkedAt)) return null;
+
+  const tags = normalizeTagList(candidate.tags);
+  if (candidate.status === 'resolved' && tags.length === 0) return null;
+
+  const ttl =
+    candidate.status === 'resolved' ? RESOLVED_CLASSIFICATION_TTL_MS : NEGATIVE_CLASSIFICATION_TTL_MS;
+  if (now - candidate.checkedAt >= ttl || now < candidate.checkedAt - 60_000) {
+    return null;
+  }
+
+  return {
+    status: candidate.status,
+    tags: candidate.status === 'empty' ? [] : tags,
+    checkedAt: candidate.checkedAt,
+  };
+}
+
+export function createClassificationCacheEntry(
+  tags: string[],
+  now = Date.now()
+): ClassificationCacheEntry {
+  const cleanTags = normalizeTagList(tags);
+  return cleanTags.length > 0
+    ? { status: 'resolved', tags: cleanTags, checkedAt: now }
+    : { status: 'empty', tags: [], checkedAt: now };
+}
+
+/**
+ * Builds a deduplication key prioritizing provider ID + content type, then normalized
+ * title + content type + release year so distinct remakes/adaptations stay visible.
+ */
+export function getWatchlistItemDedupeKey(
+  item: Pick<WatchlistItem, 'name' | 'type' | 'releaseYear' | 'tmdbId' | 'anilistId' | 'imdb_id'>
+): string {
+  const category = (item.type as string) === 'comics' ? 'books' : item.type;
+
+  if (typeof item.tmdbId === 'number' && Number.isFinite(item.tmdbId) && item.tmdbId > 0) {
+    return `tmdb:${category}:${item.tmdbId}`;
+  }
+  if (typeof item.anilistId === 'string' && item.anilistId.trim()) {
+    return `anilist:${category}:${item.anilistId.trim()}`;
+  }
+  if (typeof item.imdb_id === 'string' && item.imdb_id.trim()) {
+    return `imdb:${category}:${item.imdb_id.trim().toLowerCase()}`;
+  }
+
+  const normalizedName = item.name.toLowerCase().trim().replace(/\s+/g, ' ');
+  const year = typeof item.releaseYear === 'string' && item.releaseYear.trim()
+    ? item.releaseYear.trim()
+    : 'noyear';
+  return `title:${category}:${normalizedName}:${year}`;
+}
 
 export type MovieRegionFilter = 'all' | 'international' | 'indian' | 'korean';
 export type SeriesRegionFilter = 'all' | 'international' | 'indian' | 'k-drama' | 'p-drama';
@@ -234,15 +318,16 @@ function sanitizeCustomList(raw: unknown): CustomCountryFilter[] {
 
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
-    const code = typeof (entry as any).countryCode === 'string'
-      ? (entry as any).countryCode.trim().toUpperCase()
+    const record = entry as Record<string, unknown>;
+    const code = typeof record.countryCode === 'string'
+      ? record.countryCode.trim().toUpperCase()
       : '';
-    const label = typeof (entry as any).label === 'string' ? (entry as any).label.trim() : '';
+    const label = typeof record.label === 'string' ? record.label.trim() : '';
     if (!/^[A-Z]{2}$/.test(code) || !label || seenCodes.has(code)) continue;
     seenCodes.add(code);
     out.push({
-      id: typeof (entry as any).id === 'string' && (entry as any).id.trim()
-        ? (entry as any).id.trim()
+      id: typeof record.id === 'string' && record.id.trim()
+        ? record.id.trim()
         : `custom_${code.toLowerCase()}`,
       label,
       countryCode: code,
@@ -254,9 +339,10 @@ function sanitizeCustomList(raw: unknown): CustomCountryFilter[] {
 
 export function sanitizeCustomFilters(raw: unknown): CustomFiltersMap {
   if (!raw || typeof raw !== 'object') return {};
+  const record = raw as Record<string, unknown>;
   return {
-    movie: sanitizeCustomList((raw as any).movie),
-    series: sanitizeCustomList((raw as any).series),
+    movie: sanitizeCustomList(record.movie),
+    series: sanitizeCustomList(record.series),
   };
 }
 

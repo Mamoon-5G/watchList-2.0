@@ -12,9 +12,9 @@ export async function GET(req: NextRequest) {
   try {
     const response = await axios.get(`https://api.mangadex.org/manga?title=${encodeURIComponent(title)}&includes[]=cover_art&includes[]=author&limit=3`);
     return NextResponse.json(response.data);
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("MangaDex API Proxy Error:", error);
-    const status = error.response?.status || 500;
+    const status = axios.isAxiosError(error) ? (error.response?.status || 500) : 500;
     return NextResponse.json({ error: "MangaDex API error" }, { status });
   }
 }

@@ -6,9 +6,14 @@ import { Send, X, Search, Loader2 } from 'lucide-react';
 import { Category, SearchResult } from '@/lib/types';
 import { motion, AnimatePresence } from 'motion/react';
 import { searchTMDBOptions, getTMDBDetails } from '@/lib/tmdb';
-import { fetchEnrichedMediaMetadata } from '@/lib/metadataClient';
+import {
+  fetchOMDbEnrichmentPatch,
+  fetchPrimaryTMDBMetadata,
+  WatchlistMetadataPatch,
+} from '@/lib/metadataClient';
 import { searchBookOptions } from '@/lib/books';
 import { searchAniListOptions } from '@/lib/anilist';
+import { toast } from 'sonner';
 
 export interface NewWatchlistItemInput {
   name: string;
@@ -29,36 +34,46 @@ export interface NewWatchlistItemInput {
 }
 
 interface AddItemComposerProps {
-  onAdd: (data: NewWatchlistItemInput) => void;
+  onAdd: (data: NewWatchlistItemInput) => Promise<string | null> | string | null | void;
+  onEnrichItem?: (docId: string, patch: WatchlistMetadataPatch) => Promise<void> | void;
   activeTab: Category | 'all';
+}
+
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function buildSearchCacheKey(activeTab: Category | 'all', type: Category, queryText: string): string {
+  return `${activeTab}:${type}:${queryText.toLowerCase()}`;
 }
 
 /** Searches the matching external providers for a category (interleaving movies and TV when in All view). */
 async function fetchSearchSuggestions(
   query: string,
   selectedType: Category,
-  activeTab: Category | 'all'
+  activeTab: Category | 'all',
+  signal?: AbortSignal
 ): Promise<SearchResult[]> {
+  if (signal?.aborted) return [];
+
   if (selectedType === 'books') {
     const [bookResults, mangaResults] = await Promise.all([
-      searchBookOptions(query),
-      searchAniListOptions(query, 'MANGA'),
+      searchBookOptions(query, { signal }),
+      searchAniListOptions(query, 'MANGA', { signal }),
     ]);
     return [...mangaResults, ...bookResults];
   }
 
   if (selectedType === 'anime') {
     const [animeResults, tmdbResults] = await Promise.all([
-      searchAniListOptions(query, 'ANIME'),
-      searchTMDBOptions(query, 'anime'),
+      searchAniListOptions(query, 'ANIME', { signal }),
+      searchTMDBOptions(query, 'anime', { signal }),
     ]);
     return [...animeResults, ...tmdbResults.slice(0, 2)];
   }
 
   if (activeTab === 'all') {
     const [movieResults, seriesResults] = await Promise.all([
-      searchTMDBOptions(query, 'movie'),
-      searchTMDBOptions(query, 'series'),
+      searchTMDBOptions(query, 'movie', { signal }),
+      searchTMDBOptions(query, 'series', { signal }),
     ]);
     const interleaved: SearchResult[] = [];
     const maxLen = Math.max(movieResults.length, seriesResults.length);
@@ -69,54 +84,93 @@ async function fetchSearchSuggestions(
     return interleaved;
   }
 
-  return searchTMDBOptions(query, selectedType);
+  return searchTMDBOptions(query, selectedType, { signal });
 }
 
-export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
+export function AddItemComposer({ onAdd, onEnrichItem, activeTab }: AddItemComposerProps) {
   const [isFocused, setIsFocused] = useState(false);
   const [name, setName] = useState('');
-  const [type, setType] = useState<Category>('movie');
+  const [customType, setCustomType] = useState<Category>('movie');
   const [status, setStatus] = useState<'pending' | 'finished'>('pending');
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
-  const [isSearching, setIsSearching] = useState(false);
+  const [fetchedEntry, setFetchedEntry] = useState<{ key: string; results: SearchResult[] } | null>(null);
+  const [searchingKey, setSearchingKey] = useState<string | null>(null);
   const [isAdding, setIsAdding] = useState(false);
-  const [selectedOption, setSelectedOption] = useState<SearchResult | null>(null);
+  const [selectedOptionState, setSelectedOptionState] = useState<{
+    option: SearchResult;
+    tab: Category | 'all';
+  } | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchCacheRef = useRef<Map<string, { results: SearchResult[]; cachedAt: number }>>(new Map());
 
-  useEffect(() => {
-    if (activeTab !== 'all') {
-      setType(activeTab);
-      setSelectedOption(null);
+  const type: Category = activeTab !== 'all' ? activeTab : customType;
+  const selectedOption = selectedOptionState?.tab === activeTab ? selectedOptionState.option : null;
+  const trimmedName = name.trim();
+  const activeQueryKey =
+    isFocused && trimmedName.length > 2 && !selectedOption
+      ? buildSearchCacheKey(activeTab, type, trimmedName)
+      : null;
+
+  const abortPendingRequest = () => {
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+      searchAbortRef.current = null;
     }
-  }, [activeTab]);
+  };
 
-  // Debounced suggestion lookup with cancellation guard for stale keystrokes
+  // Debounced suggestion lookup with AbortController cancellation and in-memory cache
   useEffect(() => {
-    const trimmed = name.trim();
-    if (trimmed.length <= 2 || selectedOption) {
-      setSearchResults([]);
-      setIsSearching(false);
+    if (!activeQueryKey) {
+      abortPendingRequest();
       return;
     }
 
-    let cancelled = false;
+    const cached = searchCacheRef.current.get(activeQueryKey);
+    const hasValidCache = Boolean(cached && Date.now() - cached.cachedAt < SEARCH_CACHE_TTL_MS);
+
+    if (hasValidCache && cached) {
+      abortPendingRequest();
+      const cacheHit = cached.results;
+      const timer = setTimeout(() => {
+        setFetchedEntry({ key: activeQueryKey, results: cacheHit });
+        setSearchingKey((prev) => (prev === activeQueryKey ? null : prev));
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
-      setIsSearching(true);
+      abortPendingRequest();
+      searchAbortRef.current = controller;
+      setSearchingKey(activeQueryKey);
+
       try {
-        const results = await fetchSearchSuggestions(trimmed, type, activeTab);
-        if (!cancelled) setSearchResults(results);
+        const results = await fetchSearchSuggestions(trimmedName, type, activeTab, controller.signal);
+        if (controller.signal.aborted) return;
+        searchCacheRef.current.set(activeQueryKey, {
+          results,
+          cachedAt: Date.now(),
+        });
+        setFetchedEntry({ key: activeQueryKey, results });
       } finally {
-        if (!cancelled) setIsSearching(false);
+        if (!controller.signal.aborted) {
+          setSearchingKey((prev) => (prev === activeQueryKey ? null : prev));
+        }
       }
     }, 500);
 
     return () => {
-      cancelled = true;
       clearTimeout(timer);
+      controller.abort();
+      abortPendingRequest();
     };
-  }, [name, type, activeTab, selectedOption]);
+  }, [activeQueryKey, trimmedName, type, activeTab]);
+
+  const searchResults =
+    activeQueryKey && fetchedEntry?.key === activeQueryKey ? fetchedEntry.results : [];
+  const isSearching = Boolean(activeQueryKey && searchingKey === activeQueryKey);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -130,19 +184,27 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName || isAdding) return;
+    const submittedName = name.trim();
+    if (!submittedName || isAdding) return;
 
+    abortPendingRequest();
+    setSearchingKey(null);
     setIsAdding(true);
     try {
       let targetOption = selectedOption;
       if (!targetOption) {
-        const autoResults = await fetchSearchSuggestions(trimmedName, type, activeTab);
+        const cached = searchCacheRef.current.get(
+          buildSearchCacheKey(activeTab, type, submittedName)
+        );
+        const autoResults =
+          cached && Date.now() - cached.cachedAt < SEARCH_CACHE_TTL_MS
+            ? cached.results
+            : await fetchSearchSuggestions(submittedName, type, activeTab);
         targetOption = autoResults[0] ?? null;
       }
 
       const itemPayload: NewWatchlistItemInput = {
-        name: trimmedName,
+        name: submittedName,
         type,
         watched: status === 'finished',
         imageUrl: targetOption?.imageUrl || null,
@@ -156,27 +218,36 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
         imdb_id: null,
       };
 
+      const isTmdbCandidate =
+        targetOption?.source === 'TMDB' && type !== 'books' && targetOption?.type !== 'books';
+      const parsedTmdbId = isTmdbCandidate ? Number(targetOption.id) : NaN;
+      const tmdbId = Number.isFinite(parsedTmdbId) && parsedTmdbId > 0 ? parsedTmdbId : null;
+      const anilistId =
+        targetOption?.source === 'AniList' && type === 'anime' ? targetOption.id : null;
+
+      let detailsType: 'movie' | 'series' = type === 'series' ? 'series' : 'movie';
+      let primaryOriginCountries: string[] = [];
+
       if (type === 'movie' || type === 'series') {
-        const detailsType =
+        detailsType =
           targetOption && (targetOption.type === 'movie' || targetOption.type === 'series')
             ? targetOption.type
             : type;
-        const enriched = await fetchEnrichedMediaMetadata({
-          tmdbId: targetOption?.id ?? null,
-          title: trimmedName,
+        const primary = await fetchPrimaryTMDBMetadata({
+          tmdbId: isTmdbCandidate ? targetOption.id : null,
           releaseYear: itemPayload.releaseYear,
           type: detailsType,
           fallbackRating: targetOption?.rating ?? null,
         });
-        if (enriched.imageUrl) itemPayload.imageUrl = enriched.imageUrl;
-        itemPayload.director = enriched.director;
-        itemPayload.writer = enriched.writer;
-        itemPayload.leadActor = enriched.leadActor;
-        itemPayload.releaseYear = enriched.releaseYear || itemPayload.releaseYear;
-        itemPayload.tmdb_rating = enriched.tmdb_rating;
-        itemPayload.imdb_rating = enriched.imdb_rating;
-        itemPayload.imdb_id = enriched.imdb_id;
-        itemPayload.rating = enriched.tmdb_rating ?? itemPayload.rating;
+        if (primary.imageUrl) itemPayload.imageUrl = primary.imageUrl;
+        itemPayload.director = primary.director;
+        itemPayload.writer = primary.writer;
+        itemPayload.leadActor = primary.leadActor;
+        itemPayload.releaseYear = primary.releaseYear || itemPayload.releaseYear;
+        itemPayload.tmdb_rating = primary.tmdb_rating;
+        itemPayload.imdb_id = primary.imdb_id;
+        itemPayload.rating = primary.tmdb_rating ?? itemPayload.rating;
+        primaryOriginCountries = primary.originCountries;
       } else if (targetOption) {
         if (type !== 'books' && targetOption.source !== 'AniList') {
           const details = await getTMDBDetails(targetOption.id, type);
@@ -190,42 +261,65 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
           if (targetOption.source === 'Open Library') {
             itemPayload.imageUrl = targetOption.imageUrl.replace('-S.jpg', '-M.jpg');
           } else if (targetOption.source === 'MangaDex') {
-            itemPayload.imageUrl = targetOption.imageUrl.replace('.256.jpg', '');
+            itemPayload.imageUrl = targetOption.imageUrl.replace('.256.jpg', '.512.jpg');
           }
         }
       }
 
-      const tmdbId =
-        targetOption?.source === 'TMDB' && (type === 'series' || type === 'anime')
-          ? Number(targetOption.id) || null
-          : null;
-      const anilistId =
-        targetOption?.source === 'AniList' && type === 'anime' ? targetOption.id : null;
-
-      onAdd({
+      const createdId = await onAdd({
         ...itemPayload,
         tmdbId,
         anilistId,
       });
 
+      if (createdId === null) {
+        return;
+      }
+
       setName('');
-      setSelectedOption(null);
-      setSearchResults([]);
+      setSelectedOptionState(null);
+      setFetchedEntry(null);
       setIsFocused(true);
       setTimeout(() => inputRef.current?.focus(), 50);
+
+      // Enrich missing metadata and IMDb rating via OMDb asynchronously after item is added
+      if (
+        (type === 'movie' || type === 'series') &&
+        typeof createdId === 'string' &&
+        createdId &&
+        onEnrichItem
+      ) {
+        const isPDrama = detailsType === 'series' && primaryOriginCountries.includes('PK');
+        void (async () => {
+          const patch = await fetchOMDbEnrichmentPatch({
+            title: submittedName,
+            type: detailsType,
+            imdbId: itemPayload.imdb_id,
+            releaseYear: itemPayload.releaseYear,
+            isPDrama,
+            existing: itemPayload,
+          });
+          if (patch) {
+            await onEnrichItem(createdId, patch);
+          }
+        })();
+      }
+    } catch (err) {
+      console.error('Add item error:', err);
+      toast.error('Unable to add item right now. Please try again.');
     } finally {
       setIsAdding(false);
     }
   };
 
   const handleSelectOption = (option: SearchResult) => {
-    setSelectedOption(option);
+    setSelectedOptionState({ option, tab: activeTab });
     const currentNormalized = name.trim().toLowerCase();
     const optionNormalized = option.title.toLowerCase();
     if (optionNormalized.includes(currentNormalized) && currentNormalized.length <= optionNormalized.length) {
       setName(`${option.title} `);
     }
-    setSearchResults([]);
+    setFetchedEntry(null);
     inputRef.current?.focus();
   };
 
@@ -243,10 +337,11 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
                 type="button"
                 onClick={(e) => {
                   e.preventDefault();
-                  setSelectedOption(null);
+                  setSelectedOptionState(null);
                   inputRef.current?.focus();
                 }}
-                className="ml-1 hover:bg-indigo-200 dark:hover:bg-indigo-800/60 rounded-full p-0.5 transition-colors"
+                className="ml-1 hover:bg-indigo-200 dark:hover:bg-indigo-800/60 rounded-full p-0.5 transition-colors cursor-pointer"
+                aria-label="Clear selected match"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -256,9 +351,20 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-controls="composer-suggestions"
             value={name}
             onChange={(e) => setName(e.target.value)}
             onFocus={() => setIsFocused(true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setIsFocused(false);
+                inputRef.current?.blur();
+              }
+            }}
+            aria-label="Add item to watchlist"
+            aria-expanded={isDropdownOpen}
             placeholder="What's next on your list?"
             className="w-full relative z-10 bg-neutral-100/50 dark:bg-neutral-800/40 border-2 border-neutral-200/40 dark:border-neutral-800/40 focus:border-indigo-500 py-3.5 pl-4 pr-12 rounded-xl text-sm outline-none transition-all placeholder:text-neutral-400/50 dark:placeholder:text-neutral-500/50 font-medium"
           />
@@ -301,10 +407,10 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
               <div className="flex flex-wrap items-center justify-between gap-4">
                 {activeTab === 'all' && (
                   <div className="flex overflow-x-auto hide-scrollbar items-center gap-1 bg-neutral-100 dark:bg-neutral-800/50 p-1 rounded-xl w-full">
-                    <CategoryButton selected={type === 'movie'} onClick={() => setType('movie')} label="Movie" />
-                    <CategoryButton selected={type === 'series'} onClick={() => setType('series')} label="Series" />
-                    <CategoryButton selected={type === 'anime'} onClick={() => setType('anime')} label="Anime" />
-                    <CategoryButton selected={type === 'books'} onClick={() => setType('books')} label="Books & Comics" />
+                    <CategoryButton selected={type === 'movie'} onClick={() => setCustomType('movie')} label="Movie" />
+                    <CategoryButton selected={type === 'series'} onClick={() => setCustomType('series')} label="Series" />
+                    <CategoryButton selected={type === 'anime'} onClick={() => setCustomType('anime')} label="Anime" />
+                    <CategoryButton selected={type === 'books'} onClick={() => setCustomType('books')} label="Books & Comics" />
                   </div>
                 )}
 
@@ -319,15 +425,20 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
                     setIsFocused(false);
                     setName('');
                   }}
-                  className="ml-auto p-2 text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  className="ml-auto p-2 text-neutral-400 hover:text-neutral-900 dark:hover:text-white transition-colors rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                  aria-label="Close composer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            {name.trim().length > 2 && (
-              <div className="overflow-y-auto p-2 flex flex-col gap-1 min-h-[100px]">
+            {trimmedName.length > 2 && (
+              <div
+                id="composer-suggestions"
+                role="listbox"
+                className="overflow-y-auto p-2 flex flex-col gap-1 min-h-[100px]"
+              >
                 {isSearching ? (
                   <div className="flex items-center justify-center p-8 text-neutral-400">
                     <Loader2 className="w-5 h-5 animate-spin" />
@@ -341,17 +452,7 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
                       onClick={() => handleSelectOption(result)}
                       className="flex items-center gap-3 p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors text-left disabled:opacity-50"
                     >
-                      {result.imageUrl ? (
-                        <img
-                          src={result.imageUrl}
-                          alt={result.title}
-                          className="w-10 h-14 object-cover rounded shadow-sm bg-neutral-200 dark:bg-neutral-700"
-                        />
-                      ) : (
-                        <div className="w-10 h-14 bg-neutral-100 dark:bg-neutral-800 rounded flex items-center justify-center text-neutral-400">
-                          <Search className="w-4 h-4" />
-                        </div>
-                      )}
+                      <SuggestionThumbnail imageUrl={result.imageUrl} title={result.title} />
                       <div className="flex flex-col flex-1 min-w-0">
                         <span className="font-semibold text-sm truncate text-neutral-900 dark:text-white">
                           {result.title}
@@ -385,6 +486,31 @@ export function AddItemComposer({ onAdd, activeTab }: AddItemComposerProps) {
         </AnimatePresence>
       </form>
     </div>
+  );
+}
+
+function SuggestionThumbnail({ imageUrl, title }: { imageUrl?: string | null; title: string }) {
+  const [failed, setFailed] = useState(false);
+
+  if (!imageUrl || failed) {
+    return (
+      <div className="w-10 h-14 bg-neutral-100 dark:bg-neutral-800 rounded flex items-center justify-center text-neutral-400 shrink-0">
+        <Search className="w-4 h-4" />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={imageUrl}
+      alt={title}
+      width={40}
+      height={56}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className="w-10 h-14 object-cover rounded shadow-sm bg-neutral-200 dark:bg-neutral-700 shrink-0"
+    />
   );
 }
 

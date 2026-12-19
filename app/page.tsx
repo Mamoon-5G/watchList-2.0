@@ -23,7 +23,7 @@ export default function HomePage() {
         <div className="w-full max-w-md space-y-8">
           <div className="text-center space-y-2">
             <h2 className="text-3xl md:text-4xl font-bold tracking-tighter">Your public watchlist</h2>
-            <p className="text-neutral-500 dark:text-neutral-400">Manage and share what you're watching, reading, and planning to consume.</p>
+            <p className="text-neutral-500 dark:text-neutral-400">Manage and share what you&apos;re watching, reading, and planning to consume.</p>
           </div>
           <AuthPanel />
         </div>

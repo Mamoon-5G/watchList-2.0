@@ -36,30 +36,45 @@ export function normalizeSeasons(seasons?: unknown): Season[] {
   if (!Array.isArray(seasons)) return [];
 
   return seasons
-    .filter((raw): raw is Record<string, any> => Boolean(raw && typeof raw === 'object' && typeof raw.id === 'string'))
+    .filter(
+      (raw): raw is Record<string, unknown> =>
+        Boolean(raw && typeof raw === 'object' && typeof (raw as { id?: unknown }).id === 'string')
+    )
     .map((s) => {
       const seasonNum = Number.isFinite(Number(s.seasonNumber))
         ? Math.max(0, Math.floor(Number(s.seasonNumber)))
         : 1;
       const trimmedName = typeof s.name === 'string' ? s.name.trim() : '';
-      const status: SeasonStatus = VALID_STATUSES.has(s.status)
-        ? s.status
-        : s.watched === true
-          ? 'watched'
-          : 'not_started';
+      const rawStatus = typeof s.status === 'string' ? (s.status as SeasonStatus) : undefined;
+      const status: SeasonStatus =
+        rawStatus && VALID_STATUSES.has(rawStatus)
+          ? rawStatus
+          : s.watched === true
+            ? 'watched'
+            : 'not_started';
+      const rawProviderId = s.providerId;
+      const providerId =
+        typeof rawProviderId === 'string' || typeof rawProviderId === 'number'
+          ? rawProviderId !== ''
+            ? rawProviderId
+            : null
+          : null;
+
+      const provider: Season['provider'] =
+        s.provider === 'tmdb' || s.provider === 'anilist' || s.provider === 'manual'
+          ? s.provider
+          : 'manual';
 
       return {
-        id: s.id,
+        id: s.id as string,
         seasonNumber: seasonNum,
         name: trimmedName || `Season ${seasonNum}`,
         status,
         airDate: typeof s.airDate === 'string' && s.airDate.trim() ? s.airDate.trim() : null,
         episodeCount: Number.isFinite(Number(s.episodeCount)) ? Number(s.episodeCount) : null,
         posterPath: typeof s.posterPath === 'string' && s.posterPath.trim() ? s.posterPath.trim() : null,
-        providerId: s.providerId !== undefined && s.providerId !== null && s.providerId !== '' ? s.providerId : null,
-        provider: s.provider === 'tmdb' || s.provider === 'anilist' || s.provider === 'manual'
-          ? s.provider
-          : 'manual',
+        providerId,
+        provider,
       };
     })
     .sort((a, b) => a.seasonNumber - b.seasonNumber);

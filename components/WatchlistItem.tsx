@@ -30,16 +30,18 @@ function getCategoryFallbackIcon(type: string) {
   }
 }
 
+const MONTH_FORMATTER = new Intl.DateTimeFormat('en-US', { month: 'long' });
+
 function formatAddedDate(timestamp?: number): string {
   if (!timestamp) return '';
   const date = new Date(timestamp);
-  return `${date.getDate()} ${date.toLocaleDateString('en-US', { month: 'long' })} ${date.getFullYear()}`;
+  return `${date.getDate()} ${MONTH_FORMATTER.format(date)} ${date.getFullYear()}`;
 }
 
 function CreditLine({ label, value }: { label: string; value: string }) {
   return (
     <span className="truncate">
-      <span className="text-neutral-400 dark:text-neutral-500 mr-1.5 font-normal">{label}</span>
+      <span className="text-neutral-500 dark:text-neutral-400 mr-1.5 font-normal">{label}</span>
       <span className="text-neutral-600 dark:text-neutral-300">{value}</span>
     </span>
   );
@@ -53,9 +55,19 @@ export const WatchlistItem = React.memo(function WatchlistItem({
   onDelete,
   onOpenSeasons,
 }: WatchlistItemProps) {
-  const [imgError, setImgError] = useState(false);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const imgError = Boolean(item.imageUrl && failedImageUrl === item.imageUrl);
   const canTrackSeasons = supportsSeasonTracking(item.type);
   const seasonProgress = getSeasonProgress(item);
+  const seasonProgressSummary = seasonProgress
+    ? [
+        `${seasonProgress.watchedCount}/${seasonProgress.totalCount} watched`,
+        seasonProgress.watchingCount > 0 ? `${seasonProgress.watchingCount} watching` : null,
+        seasonProgress.skippedCount > 0 ? `${seasonProgress.skippedCount} skipped` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
   const showPDramaWriter = item.type === 'series' && (isPDrama || Boolean(item.writer));
   const isMovieOrSeries = item.type === 'movie' || item.type === 'series';
 
@@ -86,9 +98,11 @@ export const WatchlistItem = React.memo(function WatchlistItem({
           <img
             src={item.imageUrl}
             alt={item.name}
+            width={300}
+            height={450}
             loading="lazy"
             decoding="async"
-            onError={() => setImgError(true)}
+            onError={() => setFailedImageUrl(item.imageUrl ?? null)}
             className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
           />
         ) : (
@@ -124,6 +138,14 @@ export const WatchlistItem = React.memo(function WatchlistItem({
               : 'border-amber-500 text-amber-400 hover:bg-amber-900/80 hover:border-amber-400'
           }`}
           title={isOwner ? (item.watched ? 'Mark as pending' : 'Mark as watched') : undefined}
+          aria-label={
+            isOwner
+              ? item.watched
+                ? `Mark ${item.name} as pending`
+                : `Mark ${item.name} as watched`
+              : `${item.name}: ${item.watched ? 'watched' : 'pending'}`
+          }
+          aria-pressed={item.watched}
         >
           {item.watched && <Check className="w-4 h-4 stroke-[3]" />}
         </button>
@@ -156,7 +178,7 @@ export const WatchlistItem = React.memo(function WatchlistItem({
                     }}
                     className="p-1 -mr-1 rounded-lg text-red-500/70 hover:text-red-500 hover:bg-red-500/10 opacity-70 md:opacity-60 group-hover:opacity-100 transition-all duration-200 hover:scale-110 cursor-pointer shrink-0 z-20"
                     title="Delete item"
-                    aria-label="Delete item"
+                    aria-label={`Delete ${item.name}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -189,17 +211,10 @@ export const WatchlistItem = React.memo(function WatchlistItem({
                 }}
                 className="w-full min-h-[26px] flex flex-col justify-between text-left group/seasons cursor-pointer"
                 title={isOwner ? 'Manage seasons' : 'View seasons'}
+                aria-label={`${seasonProgressSummary} — ${isOwner ? 'Manage' : 'View'} seasons for ${item.name}`}
               >
                 <div className="flex items-center justify-between gap-2 text-[11px] leading-4 font-medium text-neutral-600 dark:text-neutral-300 group-hover/seasons:text-indigo-500 dark:group-hover/seasons:text-indigo-400 transition-colors">
-                  <span className="truncate">
-                    {[
-                      `${seasonProgress.watchedCount}/${seasonProgress.totalCount} watched`,
-                      seasonProgress.watchingCount > 0 ? `${seasonProgress.watchingCount} watching` : null,
-                      seasonProgress.skippedCount > 0 ? `${seasonProgress.skippedCount} skipped` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
+                  <span className="truncate">{seasonProgressSummary}</span>
                   <Layers className="w-3 h-3 shrink-0 opacity-60 group-hover/seasons:opacity-100 transition-opacity" />
                 </div>
                 <div className="mt-1.5 h-1 w-full rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden flex">
@@ -224,7 +239,7 @@ export const WatchlistItem = React.memo(function WatchlistItem({
                   e.stopPropagation();
                   onOpenSeasons(item);
                 }}
-                className="w-full min-h-[26px] flex items-center justify-between gap-2 text-[11px] leading-4 font-medium text-neutral-400 dark:text-neutral-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer group/seasons"
+                className="w-full min-h-[26px] flex items-center justify-between gap-2 text-[11px] leading-4 font-medium text-neutral-500 dark:text-neutral-400 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer group/seasons"
                 title="Track seasons"
                 aria-label="Track seasons"
               >

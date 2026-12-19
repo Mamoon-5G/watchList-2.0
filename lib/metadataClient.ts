@@ -1,6 +1,13 @@
 import axios from 'axios';
-import { Category } from './types';
+import { Category, WatchlistItem } from './types';
 import { getTMDBDetails } from './tmdb';
+
+export type WatchlistMetadataPatch = Partial<
+  Pick<
+    WatchlistItem,
+    'imageUrl' | 'releaseYear' | 'director' | 'writer' | 'leadActor' | 'imdb_id' | 'imdb_rating'
+  >
+>;
 
 export interface EnrichedItemMetadata {
   imageUrl: string | null;
@@ -33,7 +40,9 @@ async function fetchOMDbViaServerRoute(params: {
   title?: string | null;
   year?: string | null;
   type: 'movie' | 'series';
+  signal?: AbortSignal;
 }) {
+  if (params.signal?.aborted) return null;
   try {
     const query = new URLSearchParams({ type: params.type });
     if (params.imdbId) query.set('imdbId', params.imdbId);
@@ -42,17 +51,107 @@ async function fetchOMDbViaServerRoute(params: {
 
     const res = await axios.get<OMDbApiResponse>(`/api/omdb?${query.toString()}`, {
       timeout: 7000,
+      signal: params.signal,
     });
     return res.data?.metadata ?? null;
   } catch {
-    // OMDb fallback is non-blocking; return null if unavailable or unconfigured
+    // OMDb fallback is non-blocking; return null if unavailable, timed out, or cancelled
     return null;
   }
 }
 
+function hasText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 /**
- * Fetches metadata with TMDB as primary and server-side OMDb as fallback for
- * missing fields and IMDb ratings. Never overwrites TMDB fields or mixes ratings.
+ * Fetches fast primary metadata from TMDB without waiting for OMDb.
+ */
+export async function fetchPrimaryTMDBMetadata(params: {
+  tmdbId?: string | null;
+  releaseYear?: string | null;
+  type: Category;
+  fallbackRating?: number | null;
+  signal?: AbortSignal;
+}): Promise<EnrichedItemMetadata> {
+  const details = params.tmdbId
+    ? await getTMDBDetails(params.tmdbId, params.type, { signal: params.signal })
+    : { imageUrl: null };
+
+  const originCountries = details.originCountries ?? [];
+  const isPDrama = params.type === 'series' && originCountries.includes('PK');
+  const tmdbRating = details.tmdbRating ?? params.fallbackRating ?? null;
+
+  return {
+    imageUrl: details.imageUrl ?? null,
+    director: isPDrama && details.writer ? null : (details.director ?? null),
+    writer: isPDrama ? (details.writer ?? null) : null,
+    leadActor: details.leadActor ?? null,
+    releaseYear: details.releaseYear || params.releaseYear || null,
+    tmdb_rating: tmdbRating,
+    imdb_rating: null,
+    imdb_id: details.imdbId ?? null,
+    originCountries,
+  };
+}
+
+/**
+ * Fetches supplementary OMDb metadata in the background and returns only fields
+ * that fill missing values or add IMDb rating/ID without overwriting valid existing values.
+ */
+export async function fetchOMDbEnrichmentPatch(params: {
+  title: string;
+  type: 'movie' | 'series';
+  imdbId?: string | null;
+  releaseYear?: string | null;
+  isPDrama?: boolean;
+  existing?: {
+    imageUrl?: string | null;
+    releaseYear?: string | null;
+    director?: string | null;
+    writer?: string | null;
+    leadActor?: string | null;
+    imdb_id?: string | null;
+    imdb_rating?: number | null;
+  };
+  signal?: AbortSignal;
+}): Promise<WatchlistMetadataPatch | null> {
+  const omdb = await fetchOMDbViaServerRoute({
+    imdbId: params.imdbId,
+    title: params.imdbId ? null : params.title,
+    year: params.imdbId ? null : params.releaseYear,
+    type: params.type,
+    signal: params.signal,
+  });
+
+  if (!omdb || params.signal?.aborted) return null;
+
+  const existing = params.existing ?? {};
+  const patch: WatchlistMetadataPatch = {};
+
+  if (!hasText(existing.imageUrl) && hasText(omdb.poster)) patch.imageUrl = omdb.poster;
+  if (!hasText(existing.releaseYear) && hasText(omdb.year)) patch.releaseYear = omdb.year;
+  if (!hasText(existing.imdb_id) && hasText(omdb.imdbId)) patch.imdb_id = omdb.imdbId;
+  if (!hasText(existing.leadActor) && hasText(omdb.leadActor)) patch.leadActor = omdb.leadActor;
+
+  if (params.isPDrama && !hasText(existing.writer) && hasText(omdb.writer)) {
+    patch.writer = omdb.writer;
+  }
+
+  const hasWriterAfterPatch = hasText(existing.writer) || hasText(patch.writer);
+  if ((!params.isPDrama || !hasWriterAfterPatch) && !hasText(existing.director) && hasText(omdb.director)) {
+    patch.director = omdb.director;
+  }
+
+  if (omdb.imdbRating != null && existing.imdb_rating == null) {
+    patch.imdb_rating = omdb.imdbRating;
+  }
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+/**
+ * Combined TMDB primary + OMDb fallback metadata fetch (used when full enrichment is awaited together).
  */
 export async function fetchEnrichedMediaMetadata(params: {
   tmdbId?: string | null;
@@ -61,51 +160,29 @@ export async function fetchEnrichedMediaMetadata(params: {
   type: Category;
   fallbackRating?: number | null;
 }): Promise<EnrichedItemMetadata> {
-  const isMovieOrSeries = params.type === 'movie' || params.type === 'series';
-  const details = params.tmdbId
-    ? await getTMDBDetails(params.tmdbId, params.type)
-    : { imageUrl: null };
-
-  const originCountries = details.originCountries ?? [];
-  const isPDrama = params.type === 'series' && originCountries.includes('PK');
-
-  let imageUrl = details.imageUrl ?? null;
-  let releaseYear = details.releaseYear || params.releaseYear || null;
-  let director = details.director ?? null;
-  let writer = details.writer ?? null;
-  let leadActor = details.leadActor ?? null;
-  let imdbId = details.imdbId ?? null;
-  const tmdbRating = details.tmdbRating ?? params.fallbackRating ?? null;
-  let imdbRating: number | null = null;
-
-  if (isMovieOrSeries) {
-    const omdb = await fetchOMDbViaServerRoute({
-      imdbId,
-      title: imdbId ? null : params.title,
-      year: imdbId ? null : releaseYear,
-      type: params.type === 'series' ? 'series' : 'movie',
-    });
-
-    if (omdb) {
-      if (!imageUrl && omdb.poster) imageUrl = omdb.poster;
-      if (!releaseYear && omdb.year) releaseYear = omdb.year;
-      if (!imdbId && omdb.imdbId) imdbId = omdb.imdbId;
-      if (!leadActor && omdb.leadActor) leadActor = omdb.leadActor;
-      if (isPDrama && !writer && omdb.writer) writer = omdb.writer;
-      if (!director && omdb.director) director = omdb.director;
-      imdbRating = omdb.imdbRating ?? null;
-    }
+  const primary = await fetchPrimaryTMDBMetadata(params);
+  if (params.type !== 'movie' && params.type !== 'series') {
+    return primary;
   }
 
+  const isPDrama = params.type === 'series' && primary.originCountries.includes('PK');
+  const omdbPatch = await fetchOMDbEnrichmentPatch({
+    title: params.title,
+    type: params.type,
+    imdbId: primary.imdb_id,
+    releaseYear: primary.releaseYear,
+    isPDrama,
+    existing: primary,
+  });
+
+  if (!omdbPatch) return primary;
+
   return {
-    imageUrl,
-    director: isPDrama && writer ? null : director,
-    writer: isPDrama ? writer : null,
-    leadActor,
-    releaseYear,
-    tmdb_rating: tmdbRating,
-    imdb_rating: imdbRating,
-    imdb_id: imdbId,
-    originCountries,
+    ...primary,
+    ...omdbPatch,
+    director:
+      isPDrama && (hasText(omdbPatch.writer) || hasText(primary.writer))
+        ? null
+        : (omdbPatch.director ?? primary.director),
   };
 }
