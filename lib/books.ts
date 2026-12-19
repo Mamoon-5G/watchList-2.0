@@ -1,5 +1,10 @@
 import { SearchResult } from './types';
 import { cleanQuery, isRequestCanceled, searchTMDBOptions } from './tmdb';
+import {
+  deduplicateOpenLibraryResults,
+  GoogleBooksSearchResponse,
+  mergeBookSearchResults,
+} from './googleBooks';
 import axios from 'axios';
 
 interface OpenLibraryDoc {
@@ -9,6 +14,7 @@ interface OpenLibraryDoc {
   cover_i?: number;
   author_name?: string[];
   ratings_average?: number;
+  isbn?: string[];
   subject?: string[];
 }
 
@@ -33,20 +39,67 @@ interface AniListMangaMatch {
   staff?: { edges?: Array<{ node?: { name?: { full?: string | null } | null } | null }> | null } | null;
 }
 
+const UNUSABLE_OL_TITLE_RE =
+  /(?:^|\b)(?:sparknotes|classicnotes|gradesaver|monarch notes|supersummary|summary of|study guide|book analysis)(?:\b|$)|^summary\s*:/i;
+
+function normalizeOpenLibraryResults(docs: OpenLibraryDoc[]): {
+  results: SearchResult[];
+  isbnsById: Record<string, string[]>;
+} {
+  const normalized: SearchResult[] = [];
+  const isbnsById: Record<string, string[]> = {};
+
+  for (const entry of docs) {
+    const title = entry.title?.trim();
+    if (!entry.key || !title || UNUSABLE_OL_TITLE_RE.test(title)) {
+      continue;
+    }
+    normalized.push({
+      id: entry.key,
+      title,
+      releaseYear: entry.first_publish_year ? String(entry.first_publish_year) : undefined,
+      imageUrl: entry.cover_i ? `https://covers.openlibrary.org/b/id/${entry.cover_i}-S.jpg` : null,
+      source: 'Open Library',
+      type: 'books',
+      author: entry.author_name?.[0],
+      rating: entry.ratings_average ? Math.round(entry.ratings_average * 2 * 10) / 10 : null,
+    });
+    if (Array.isArray(entry.isbn) && entry.isbn.length > 0) {
+      isbnsById[entry.key] = entry.isbn.slice(0, 10);
+    }
+  }
+
+  const deduped = deduplicateOpenLibraryResults(normalized, isbnsById);
+  const topResults = deduped.results.slice(0, 3);
+  const topIsbnsById: Record<string, string[]> = {};
+  for (const item of topResults) {
+    if (deduped.isbnsById[item.id]) {
+      topIsbnsById[item.id] = deduped.isbnsById[item.id];
+    }
+  }
+
+  return { results: topResults, isbnsById: topIsbnsById };
+}
+
 export async function searchBookOptions(
   query: string,
   options?: { signal?: AbortSignal }
 ): Promise<SearchResult[]> {
   if (!query || options?.signal?.aborted) return [];
   const cleanedQuery = cleanQuery(query);
+  if (!cleanedQuery) return [];
   const results: SearchResult[] = [];
   const signal = options?.signal;
 
-  const [olRes, mdRes, tmdbRes] = await Promise.allSettled([
-    axios.get(`https://openlibrary.org/search.json?q=${encodeURIComponent(cleanedQuery)}&limit=3`, {
+  const [olRes, gbRes, mdRes, tmdbRes] = await Promise.allSettled([
+    axios.get(`https://openlibrary.org/search.json?q=${encodeURIComponent(cleanedQuery)}&limit=5`, {
       timeout: 6000,
       signal,
     }),
+    axios.get<Partial<GoogleBooksSearchResponse>>(
+      `/api/books?q=${encodeURIComponent(cleanedQuery)}`,
+      { timeout: 6000, signal }
+    ),
     axios.get(`/api/mangadex?title=${encodeURIComponent(cleanedQuery)}`, {
       timeout: 6000,
       signal,
@@ -56,23 +109,33 @@ export async function searchBookOptions(
 
   if (signal?.aborted) return [];
 
+  let olResults: SearchResult[] = [];
+  let olIsbnsById: Record<string, string[]> = {};
+
   if (olRes.status === 'fulfilled') {
-    const docs: OpenLibraryDoc[] = olRes.value.data?.docs || [];
-    for (const entry of docs) {
-      results.push({
-        id: entry.key,
-        title: entry.title,
-        releaseYear: entry.first_publish_year ? String(entry.first_publish_year) : undefined,
-        imageUrl: entry.cover_i ? `https://covers.openlibrary.org/b/id/${entry.cover_i}-S.jpg` : null,
-        source: 'Open Library',
-        type: 'books',
-        author: entry.author_name?.[0],
-        rating: entry.ratings_average ? Math.round(entry.ratings_average * 2 * 10) / 10 : null,
-      });
-    }
+    const docs: OpenLibraryDoc[] = Array.isArray(olRes.value.data?.docs) ? olRes.value.data.docs : [];
+    const normalized = normalizeOpenLibraryResults(docs);
+    olResults = normalized.results;
+    olIsbnsById = normalized.isbnsById;
   } else if (!isRequestCanceled(olRes.reason)) {
     console.error('OpenLibrary API error:', olRes.reason);
   }
+
+  let gbResults: SearchResult[] = [];
+  let gbIsbnsById: Record<string, string[]> = {};
+
+  if (gbRes.status === 'fulfilled') {
+    if (Array.isArray(gbRes.value.data?.results)) {
+      gbResults = gbRes.value.data.results;
+    }
+    if (gbRes.value.data?.isbnsById && typeof gbRes.value.data.isbnsById === 'object') {
+      gbIsbnsById = gbRes.value.data.isbnsById;
+    }
+  } else if (!isRequestCanceled(gbRes.reason)) {
+    console.error('Google Books API error:', gbRes.reason);
+  }
+
+  results.push(...mergeBookSearchResults(olResults, gbResults, { olIsbnsById, gbIsbnsById }));
 
   if (mdRes.status === 'fulfilled') {
     const mangaList: MangaDexManga[] = mdRes.value.data?.data || [];
